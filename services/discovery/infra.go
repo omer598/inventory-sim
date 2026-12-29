@@ -23,7 +23,7 @@ func plainFields() []string {
 // recordFields are plainFields, the region, and what tells arrays and their
 // members.
 func recordFields() []string {
-	return append(plainFields(), "region", "source_id", "array_id", "members", "status")
+	return append(plainFields(), "region", "source_id", "array_id", "members", "status", "action_at")
 }
 
 // liveRecords reads every record of the account that is not deleted.

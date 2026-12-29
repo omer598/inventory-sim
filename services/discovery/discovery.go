@@ -10,6 +10,9 @@
 // writer asks: it describes the volume's members by id, completes their
 // records, and brings the volume's size in step.
 //
+// It also ends actions whose end was never recorded, which would leave their
+// volume migrating for good: see recover.go.
+//
 // Every write names only the fields it changes and is conditional on the
 // values the comparison was based on, so it never undoes what another
 // service, or the other replica, wrote in the meantime. A write that loses
@@ -148,11 +151,15 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 	if err != nil {
 		return err
 	}
+	recovered, err := d.recoverActions(ctx, account, inv)
+	if err != nil {
+		return err
+	}
 	resized, err := d.write(ctx, inv.totalsOps(account))
 	if err != nil {
 		return err
 	}
-	log.Info("discovery done", "volumes", len(inv.vols), "saved", saved, "deleted", deleted, "resized", resized,
+	log.Info("discovery done", "volumes", len(inv.vols), "saved", saved, "deleted", deleted, "resized", resized, "recovered", recovered,
 		"regions", len(regions), "skipped", skipped, "read", readTook, "scan", scanTook, "took", rt.Now(ctx).Sub(start))
 	return nil
 }
