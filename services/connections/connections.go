@@ -1,10 +1,15 @@
 // Package connections records agents connecting and disconnecting, and
 // moves the volumes on their instance between monitored and unmonitored.
+//
+// Events are not ordered and can come twice. When an agent reconnects, the
+// disconnect of its old connection can arrive after the connect of its new
+// one, so an event only acts on the connection it names.
 package connections
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"inventory/infra/queue"
@@ -57,12 +62,18 @@ func (c *Connections) Run(ctx context.Context) error {
 func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) error {
 	switch ev.Kind {
 	case "connect":
-		if _, err := c.conns.Put(ctx, model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}); err != nil {
+		if err := c.connect(ctx, ev); err != nil {
 			return err
 		}
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
 	case "disconnect":
-		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance); err != nil {
+		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID)); err != nil && !errors.Is(err, store.ErrConditionFailed) {
+			return err
+		}
+		// A record that is still there is another connection's: the agent is
+		// connected. No record can also mean an earlier delivery of this
+		// event deleted it and then failed, so the volumes still move.
+		if _, connected, err := c.conns.Get(ctx, ev.Account, ev.Instance, "id"); err != nil || connected {
 			return err
 		}
 		// Agents reconnect within seconds, and events are not ordered: a
@@ -71,6 +82,25 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusMonitored, model.StatusUnmonitored, rt.Now(ctx).Add(-2*time.Minute))
 	}
 	return nil
+}
+
+// connect records the connection, unless the record is already of this one or
+// of a newer one. Both times are the same agent's clock.
+func (c *Connections) connect(ctx context.Context, ev model.ConnectionEvent) error {
+	cur, found, err := c.conns.Get(ctx, ev.Account, ev.Instance)
+	if err != nil {
+		return err
+	}
+	unchanged := store.Missing("rev")
+	if found {
+		if cur.ConnectionID == ev.ConnectionID || cur.ConnectedAt.After(ev.At) {
+			return nil
+		}
+		unchanged = store.Eq("rev", cur.Rev)
+	}
+	// If the record changed since, this fails and the event comes back.
+	_, err = c.conns.Put(ctx, model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}, unchanged)
+	return err
 }
 
 // flip moves the instance's volumes in status from to status to, except
