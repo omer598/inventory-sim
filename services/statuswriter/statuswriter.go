@@ -66,8 +66,15 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Info("no such volume; dropping")
 		return nil
 	}
-	if rep.At.Before(vol.ActionAt) {
+	// The agent stamps the report and the dispatcher stamped the action, so
+	// their times say little when the report is about that very action: the
+	// agent's clock may be behind.
+	if rep.ActionID != vol.ActionID && rep.At.Before(vol.ActionAt) {
 		log.Info("report older than the volume's action; dropping")
+		return nil
+	}
+	if rep.State == model.ReportRunning && rep.ActionID == vol.ArrayID {
+		log.Info("progress of an action that already succeeded; dropping")
 		return nil
 	}
 	// Record the members as soon as the agent reports them, once.
