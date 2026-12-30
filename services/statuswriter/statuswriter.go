@@ -19,6 +19,10 @@ import (
 	"inventory/model"
 )
 
+// maxSkew is how far an agent's clock may be behind the dispatcher's before
+// a report that ends an action is taken to be about an earlier attempt.
+const maxSkew = 30 * time.Second
+
 // StatusWriter is one replica.
 type StatusWriter struct {
 	volumes *store.Collection[model.Volume]
@@ -73,6 +77,14 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Info("report older than the volume's action; dropping")
 		return nil
 	}
+	// A post that timed out is tried again under the same id, a minute later.
+	// What the agent said of the first attempt does not end the second. If a
+	// clock is so far behind that this drops the real answer, discovery ends
+	// the action.
+	if didNotRun(rep.State) && rep.At.Before(vol.ActionAt.Add(-maxSkew)) {
+		log.Info("report of an earlier attempt; dropping")
+		return nil
+	}
 	if rep.State == model.ReportRunning && rep.ActionID == vol.ArrayID {
 		log.Info("progress of an action that already succeeded; dropping")
 		return nil
@@ -121,6 +133,11 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	}
 	body, _ := json.Marshal(model.Refresh{Account: vol.Account, VolumeID: vol.ID, Region: vol.Region, RequestedAt: rt.Now(ctx)})
 	return queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body})
+}
+
+// didNotRun reports whether state says that the action did not run.
+func didNotRun(state string) bool {
+	return state == model.ReportFailed || state == model.ReportRejected || state == model.ReportPending
 }
 
 // retire marks deleted the members of the arrays vol's new array replaced.

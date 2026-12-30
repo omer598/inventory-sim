@@ -439,6 +439,29 @@ func TestOldReportOfAnotherActionIsDropped(t *testing.T) {
 	w.wantStatus("vol-1", model.StatusMigrating)
 }
 
+// The dispatcher posts an action again, under the same id, when a post times
+// out. What the agent said of the first post must not end the second.
+func TestReportOfAnEarlierAttemptDoesNotEndTheAction(t *testing.T) {
+	for _, state := range []string{model.ReportFailed, model.ReportPending, model.ReportRejected} {
+		t.Run(state, func(t *testing.T) {
+			w := account(t)
+			w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", 0))
+			w.report(0, "act-1", state, -time.Minute)
+			w.run(time.Minute, statuswriterSvc)
+			if r := w.record("vol-1"); r.Status != model.StatusMigrating || r.ActionID != "act-1" {
+				t.Errorf("status %q, action %q: want migrating, act-1", r.Status, r.ActionID)
+			}
+		})
+	}
+	t.Run("succeeded", func(t *testing.T) { // it did run: the attempt does not matter
+		w := account(t)
+		w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", 0))
+		w.report(0, "act-1", model.ReportSucceeded, -time.Minute)
+		w.run(time.Minute, statuswriterSvc)
+		w.wantStatus("vol-1", model.StatusManaged)
+	})
+}
+
 func TestLateProgressDoesNotReopenAFinishedAction(t *testing.T) {
 	w := account(t)
 	w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", time.Minute))
