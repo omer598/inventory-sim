@@ -3,6 +3,7 @@ package regression
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,6 +42,23 @@ func TestOptimizerReadsTheSettingsOnce(t *testing.T) {
 	w.optimize(true)
 	if n := w.calls["store"]; n > 5 {
 		t.Errorf("%d store calls for 500 volumes", n)
+	}
+}
+
+// A job that cannot be read never will be: it is deleted, but not silently,
+// and the jobs after it still run.
+func TestOptimizerReportsAJobItCannotRead(t *testing.T) {
+	w := account(t)
+	r := rec("vol-1", model.StatusMonitored)
+	r.UsedGiB = 30
+	w.seed(model.Volumes, r)
+	w.enqueue(model.OptimizerJobs, []byte("{not json"), w.now)
+	w.optimize(true) // sends a good job, and checks that none is left
+	if n := strings.Count(w.log.String(), "bad job"); n != 1 {
+		t.Errorf("reported %d times, want once", n)
+	}
+	if got := w.requests(); len(got) != 1 {
+		t.Errorf("%d requests from the good job, want 1", len(got))
 	}
 }
 
