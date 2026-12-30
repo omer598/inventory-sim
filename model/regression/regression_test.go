@@ -626,3 +626,27 @@ func TestDiscoveryLeavesActionsItCannotJudge(t *testing.T) {
 		})
 	}
 }
+
+// However many regions an account has, a few are listed at a time, and all
+// of them are.
+func TestDiscoveryLimitsTheRegionsItListsAtOnce(t *testing.T) {
+	w := account(t)
+	w.regions = nil
+	for i := range 60 {
+		v := vol(fmt.Sprintf("vol-%02d", i))
+		v.Region = fmt.Sprintf("r%d", i)
+		w.regions = append(w.regions, v.Region)
+		w.vols = append(w.vols, v)
+	}
+	w.discover()
+	for _, v := range w.vols {
+		if w.record(v.ID).Region != v.Region {
+			t.Errorf("%s of %s was not recorded", v.ID, v.Region)
+		}
+	}
+	for _, g := range w.groups {
+		if g.peak > 20 {
+			t.Errorf("%d regions at once, want at most 20", g.peak)
+		}
+	}
+}

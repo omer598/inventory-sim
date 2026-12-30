@@ -161,12 +161,17 @@ type regionScan struct {
 	err    error
 }
 
-// scanRegions lists the regions side by side: the cloud limits the rate per
-// region. A region that fails says so in its scan. The error is only for a
+// maxScans is how many regions of an account are listed at once. The cloud
+// limits the rate per account and region, so regions do not compete for it:
+// this bounds what a run holds open, not the rate.
+const maxScans = 20
+
+// scanRegions lists the account's regions side by side, each one page at a
+// time. A region that fails says so in its scan. The error is only for a
 // run that is out of time.
 func scanRegions(ctx context.Context, account string, regions []string) ([]regionScan, error) {
 	scans := make([]regionScan, len(regions))
-	g := rt.NewGroup(ctx, 0)
+	g := rt.NewGroup(ctx, maxScans)
 	for i, region := range regions {
 		g.Go(ctx, func(ctx context.Context) error {
 			s := &scans[i]

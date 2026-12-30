@@ -62,7 +62,7 @@ type world struct {
 	log    bytes.Buffer
 }
 
-type group struct{ limit, active int }
+type group struct{ limit, active, peak int }
 
 type message struct {
 	id       string
@@ -214,6 +214,7 @@ func (w *world) try(req *wire.Request) bool {
 				return false
 			}
 			g.active++
+			g.peak = max(g.peak, g.active)
 		}
 		w.nextID++
 		w.service[w.nextID] = w.service[req.GID]
