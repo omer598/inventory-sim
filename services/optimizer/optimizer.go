@@ -61,10 +61,21 @@ func (o *Optimizer) Run(ctx context.Context) error {
 }
 
 func (o *Optimizer) run(ctx context.Context, account string) error {
+	cfg, found, err := o.accounts.Get(ctx, account, account)
+	if err != nil {
+		return err
+	}
+	if !found || !cfg.AutoOptimize {
+		rt.Log(ctx).Info("optimizer is off", "account", account)
+		return nil
+	}
+	// The fields used below, and no others: the records are most of what the
+	// services read from the store.
+	fields := []string{"id", "status", "size_gib", "iops", "throughput", "attached_to", "used_gib"}
 	var vols []model.Volume
 	after := ""
 	for {
-		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Limit: 1000, After: after})
+		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Fields: fields, Limit: 1000, After: after})
 		if err != nil {
 			return err
 		}
@@ -76,13 +87,6 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 	}
 	picked, resized := 0, 0
 	for _, v := range vols {
-		cfg, found, err := o.accounts.Get(ctx, account, account)
-		if err != nil {
-			return err
-		}
-		if !found || !cfg.AutoOptimize {
-			break
-		}
 		req := model.ActionRequest{ActionID: rt.NewID(ctx, "act"), Account: account, VolumeID: v.ID,
 			IOPS: v.IOPS, Throughput: v.Throughput, RequestedAt: rt.Now(ctx)}
 		switch {
