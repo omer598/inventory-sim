@@ -495,19 +495,23 @@ func value(v any) wire.Value {
 		return wire.Value{K: wire.KTime, I: t.UnixNano()}
 	}
 	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.String {
+	switch rv.Kind() {
+	case reflect.String:
 		return wire.Value{K: wire.KString, S: rv.String()}
+	case reflect.Bool:
+		return wire.Value{K: wire.KBool, B: rv.Bool()}
 	}
 	return wire.Value{K: wire.KInt, I: rv.Int()}
 }
 
-// seed stores a record as it is, a day old unless it says otherwise.
+// seed stores a record as it is, a day old unless it says otherwise. Its
+// empty strings are absent fields, which no condition on a value matches.
 func (w *world) seed(coll string, rec any) {
 	rv := reflect.ValueOf(rec)
 	d := wire.Doc{"created_at": value(w.now.Add(-24 * time.Hour)), "updated_at": value(w.now.Add(-24 * time.Hour)), "rev": value(1)}
 	for i := range rv.NumField() {
 		f := rv.Field(i)
-		if t, ok := f.Interface().(time.Time); (ok && t.IsZero()) || rv.Type().Field(i).Name == "Rev" {
+		if t, ok := f.Interface().(time.Time); (ok && t.IsZero()) || rv.Type().Field(i).Name == "Rev" || (f.Kind() == reflect.String && f.Len() == 0) {
 			continue
 		}
 		d[rv.Type().Field(i).Tag.Get("store")] = value(f.Interface())

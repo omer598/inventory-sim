@@ -43,7 +43,7 @@ func (d *Discovery) sweepReplaced(ctx context.Context, account string, inv *inve
 			continue
 		}
 		rt.Log(ctx).Warn("nothing is left of a replaced volume; marking it deleted", "account", account, "volume", id, "status", r.Status)
-		conds := []store.Cond{store.Eq("status", r.Status), store.Eq("array_id", r.ArrayID)}
+		conds := sameArray(*r)
 		if r.Status == model.StatusMigrating {
 			conds = append(conds, store.OlderThan("action_at", overdue))
 		}

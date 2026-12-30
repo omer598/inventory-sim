@@ -56,10 +56,21 @@ func (d *Discovery) recoverActions(ctx context.Context, account string, inv *inv
 		}
 		log.Warn("action overdue; ending it", "outcome", outcome)
 		// A new action, or a report of this one, changes one of these.
-		ops = append(ops, store.UpdateOp(account, r.ID, store.Update{Set: set, If: []store.Cond{
-			store.Eq("status", model.StatusMigrating), store.Eq("array_id", r.ArrayID), store.OlderThan("action_at", overdue)}}))
+		conds := append(sameArray(r), store.OlderThan("action_at", overdue))
+		ops = append(ops, store.UpdateOp(account, r.ID, store.Update{Set: set, If: conds}))
 	}
 	return d.write(ctx, ops)
+}
+
+// sameArray returns conditions that hold while r has its status and array.
+// A volume without an array may lack the field, and then no condition on its
+// value holds. It needs none: it gets an array only as it becomes managed.
+func sameArray(r model.Volume) []store.Cond {
+	conds := []store.Cond{store.Eq("status", r.Status)}
+	if r.ArrayID != "" {
+		conds = append(conds, store.Eq("array_id", r.ArrayID))
+	}
+	return conds
 }
 
 // builtArray is an array the cloud shows, and the action that built it.
