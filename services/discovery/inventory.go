@@ -26,10 +26,11 @@ type inventory struct {
 	volAt   map[string]int    // id to index in vols
 	types   map[string]string // instance id to instance type
 	regions []string          // the regions listed to the end
+	sources map[string]bool   // the volumes some listed member belongs to
 }
 
 func newInventory(recs []model.Volume) *inventory {
-	inv := &inventory{recAt: map[string]int{}, volAt: map[string]int{}, types: map[string]string{}}
+	inv := &inventory{recAt: map[string]int{}, volAt: map[string]int{}, types: map[string]string{}, sources: map[string]bool{}}
 	inv.addRecords(recs)
 	return inv
 }
@@ -49,6 +50,9 @@ func (inv *inventory) addScan(s regionScan) {
 		if _, ok := inv.volAt[v.ID]; !ok {
 			inv.volAt[v.ID] = len(inv.vols)
 			inv.vols = append(inv.vols, v)
+			if src := v.Tags[cloud.TagSource]; src != "" {
+				inv.sources[src] = true
+			}
 		}
 	}
 	for _, i := range s.insts {
@@ -101,17 +105,16 @@ func ownedByArray(rec model.Volume) bool {
 
 // want returns rec as it should be, given its volume.
 func (inv *inventory) want(rec model.Volume, v cloud.Volume, conns map[string]bool) model.Volume {
-	if t, ok := inv.types[v.AttachedTo]; ok {
-		rec.InstanceType = t
-	} else if rec.AttachedTo != v.AttachedTo {
-		rec.InstanceType = "" // not attached, or to an instance not listed yet
+	// Once an array is being built for it, a volume that is detached may
+	// have been replaced already: then its array has its place.
+	if rec.Status != model.StatusMigrating || !inv.sources[v.ID] {
+		inv.attach(&rec, v.AttachedTo)
 	}
 	rec.Region = v.Region
 	rec.SizeGiB = v.SizeGiB
 	rec.Type = v.Type
 	rec.IOPS = v.IOPS
 	rec.Throughput = v.Throughput
-	rec.AttachedTo = v.AttachedTo
 	if src := v.Tags[cloud.TagSource]; src != "" {
 		rec.SourceID = src
 		rec.ArrayID = v.Tags[cloud.TagArray]
@@ -128,6 +131,16 @@ func (inv *inventory) want(rec model.Volume, v cloud.Volume, conns map[string]bo
 		rec.Status = model.StatusUnmonitored
 	}
 	return rec
+}
+
+// attach records that rec is attached to instance.
+func (inv *inventory) attach(rec *model.Volume, instance string) {
+	if t, ok := inv.types[instance]; ok {
+		rec.InstanceType = t
+	} else if rec.AttachedTo != instance {
+		rec.InstanceType = "" // not attached, or to an instance not listed yet
+	}
+	rec.AttachedTo = instance
 }
 
 // diff returns the fields that turn old into want, and conditions that hold
@@ -219,7 +232,10 @@ func deleteOps(account string, recs []model.Volume, still []cloud.Volume) []stor
 }
 
 // array is what the cloud says of one array.
-type array struct{ members, size int }
+type array struct {
+	members, size int
+	instance      string // the one all members are attached to, or none
+}
 
 // arrays counts and sums the listed member volumes, by the managed volume they belong
 // to and the action that built them: while one array replaces another, a
@@ -233,6 +249,11 @@ func (inv *inventory) arrays() map[[2]string]array {
 		}
 		k := [2]string{src, v.Tags[cloud.TagArray]}
 		a := out[k]
+		if a.members == 0 {
+			a.instance = v.AttachedTo
+		} else if a.instance != v.AttachedTo {
+			a.instance = ""
+		}
 		a.members++
 		a.size += v.SizeGiB
 		out[k] = a
@@ -289,8 +310,9 @@ func (inv *inventory) lostMemberOps(account string, members []model.Volume) ([]s
 	return ops, ids
 }
 
-// totalsOps returns the writes that bring managed volumes' sizes in step
-// with their arrays, which agents grow on their own. An array with members
+// totalsOps returns the writes that bring managed volumes in step with their
+// arrays: their sizes, which agents grow on their own, and the instance the
+// members are attached to, whose agent the dispatcher asks for resizes. An array with members
 // missing from the listing is left for the next run: its sum would be wrong.
 //
 // IOPS and throughput stay as the agent reported them. Growing an array
@@ -311,6 +333,9 @@ func (inv *inventory) totalsOps(account string) []store.Op {
 		}
 		want := r
 		want.SizeGiB = a.size
+		if a.instance != "" {
+			inv.attach(&want, a.instance)
+		}
 		set, conds := diff(r, want)
 		if len(set) == 0 {
 			continue

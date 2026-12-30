@@ -3,8 +3,8 @@
 // Every 10 minutes, for each account, it reads the account's live records,
 // lists every volume in every region the account uses, and compares the two
 // in memory. It writes only what differs: new volumes, changed fields,
-// volumes that are gone, and managed volumes whose size is out of step with
-// their array.
+// volumes that are gone, and managed volumes whose size or instance is out of
+// step with their array.
 //
 // Between runs, it refreshes one managed volume's array when the status
 // writer asks: it describes the volume's members by id, completes their
