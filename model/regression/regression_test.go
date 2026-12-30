@@ -168,6 +168,30 @@ func TestDiscoveryDeletedRecords(t *testing.T) {
 	w.wantStatus("vol-long", model.StatusMonitored) // the record is wrong
 }
 
+// A job that can never succeed would come back for good.
+func TestDiscoveryOfAnAccountWithNoAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		errs map[string]string
+		left int
+	}{
+		{"no access anywhere", map[string]string{"r1": wire.ErrCodeUnauthorized, "r2": wire.ErrCodeUnauthorized}, 0},
+		{"no access, and an outage", map[string]string{"r1": wire.ErrCodeUnauthorized, "r2": wire.ErrCodeUnavailable}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := account(t)
+			w.regions = []string{"r1", "r2"}
+			w.regionErr = tc.errs
+			w.seed(model.Volumes, rec("vol-1", model.StatusMonitored))
+			w.discover()
+			if n := len(w.queues[model.DiscoveryJobs]); n != tc.left {
+				t.Errorf("%d jobs left on the queue, want %d", n, tc.left)
+			}
+			w.wantStatus("vol-1", model.StatusMonitored)
+		})
+	}
+}
+
 // Another service, and the collector, write while discovery works.
 func TestDiscoveryKeepsConcurrentWrites(t *testing.T) {
 	w := account(t)

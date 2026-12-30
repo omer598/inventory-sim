@@ -113,6 +113,7 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 	}
 	inv := newInventory(recs)
 	skipped := 0
+	var failed error // the first failure that may pass
 	for _, s := range scans {
 		if s.err != nil {
 			// Its volumes are unknown, not gone: this run leaves them alone.
@@ -122,12 +123,20 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 				continue
 			}
 			log.Warn("region not scanned", "region", s.region, "err", s.err)
+			if failed == nil {
+				failed = s.err
+			}
 			continue
 		}
 		inv.addScan(s)
 	}
 	if len(regions) > 0 && skipped == len(regions) {
-		return errors.Join(errors.New("no region could be scanned"), scans[0].err)
+		if failed != nil {
+			return errors.Join(errors.New("no region could be scanned"), failed)
+		}
+		// Trying again would not help: the next run sees whether access is back.
+		log.Warn("no access to any region", "regions", len(regions))
+		return nil
 	}
 	scanTook := rt.Now(ctx).Sub(start) - readTook
 
