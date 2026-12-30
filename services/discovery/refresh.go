@@ -156,7 +156,8 @@ func (d *Discovery) refresh(ctx context.Context, account string, ids []string) (
 func (inv *inventory) describeMembers(ctx context.Context, account, region string, ids []string) (regionScan, error) {
 	s := regionScan{region: region}
 	var err error
-	if s.vols, err = describeByID(ctx, account, region, ids); err != nil {
+	s.vols, err = describeByID(ctx, account, region, ids)
+	if err != nil {
 		return s, fmt.Errorf("describing the members: %w", err)
 	}
 	if unknown := inv.untyped(s.vols); len(unknown) > 0 {

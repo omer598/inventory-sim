@@ -115,7 +115,8 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	for _, id := range rep.Members {
 		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
 			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID}
-		if _, err := w.volumes.Put(ctx, member, store.Missing("rev")); err != nil && !errors.Is(err, store.ErrConditionFailed) {
+		_, err := w.volumes.Put(ctx, member, store.Missing("rev"))
+		if err != nil && !errors.Is(err, store.ErrConditionFailed) {
 			return fmt.Errorf("recording member %s: %w", id, err)
 		}
 	}

@@ -72,15 +72,18 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		}
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
 	case "disconnect":
-		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID)); err != nil && !errors.Is(err, store.ErrConditionFailed) {
+		_, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID))
+		if err != nil && !errors.Is(err, store.ErrConditionFailed) {
 			return fmt.Errorf("deleting the connection: %w", err)
 		}
 		// A record that is still there is another connection's: the agent is
 		// connected. No record can also mean an earlier delivery of this
 		// event deleted it and then failed, so the volumes still move.
-		if _, connected, err := c.conns.Get(ctx, ev.Account, ev.Instance, "id"); err != nil {
+		_, connected, err := c.conns.Get(ctx, ev.Account, ev.Instance, "id")
+		if err != nil {
 			return fmt.Errorf("checking for another connection: %w", err)
-		} else if connected {
+		}
+		if connected {
 			return nil
 		}
 		// Agents reconnect within seconds, and events are not ordered: a

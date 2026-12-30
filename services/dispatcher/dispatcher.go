@@ -112,9 +112,11 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		}
 		return nil
 	}
-	if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
+	_, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo)
+	if err != nil {
 		return fmt.Errorf("reading the connection: %w", err)
-	} else if !connected {
+	}
+	if !connected {
 		log.Info("agent not connected; dropping")
 		return nil
 	}

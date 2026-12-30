@@ -48,8 +48,12 @@ func (o *Optimizer) Run(ctx context.Context) error {
 		}
 		for _, m := range msgs {
 			var job model.Job
-			if err := json.Unmarshal(m.Body, &job); err == nil {
-				if err := o.run(ctx, job.Account); err != nil {
+			err := json.Unmarshal(m.Body, &job)
+			if err != nil {
+				rt.Log(ctx).Error("bad job", "err", err) // nothing to run for it: deleted below
+			} else {
+				err = o.run(ctx, job.Account)
+				if err != nil {
 					rt.Log(ctx).Error("optimizer failed", "account", job.Account, "err", err)
 					continue
 				}
