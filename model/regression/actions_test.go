@@ -157,3 +157,30 @@ func TestDispatcherUndoesOnlyItsOwnMark(t *testing.T) {
 		})
 	}
 }
+
+// A request that fails comes back alone. The others were handled: a busy
+// one was already sent again, and would multiply.
+func TestDispatcherDeletesWhatItHandled(t *testing.T) {
+	w := account(t)
+	busy := w.migrating("vol-running", "", "act-0", time.Minute)
+	w.seed(model.Volumes, busy)
+	w.seed(model.Volumes, rec("vol-busy", model.StatusMonitored))
+	w.seed(model.Volumes, rec("vol-fails", model.StatusMonitored))
+	w.before = func(req *wire.Request) string {
+		if req.Op == "store.get" && req.Store.ID == "vol-fails" {
+			return wire.ErrCodeUnavailable
+		}
+		return ""
+	}
+	w.request("vol-busy", "vol-fails", "vol-unknown")
+	w.run(3*time.Minute+30*time.Second, dispatcherSvc)
+	left := map[string]int{}
+	for _, m := range w.queues[model.Actions] {
+		var r model.ActionRequest
+		_ = json.Unmarshal(m.body, &r)
+		left[r.VolumeID]++
+	}
+	if len(left) != 2 || left["vol-busy"] != 1 || left["vol-fails"] != 1 {
+		t.Errorf("left on the queue: %v, want vol-busy and vol-fails once each", left)
+	}
+}

@@ -50,7 +50,6 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			continue
 		}
 		var receipts []string
-		failed := false
 		for _, m := range msgs {
 			var req model.ActionRequest
 			if err := json.Unmarshal(m.Body, &req); err != nil {
@@ -60,13 +59,12 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			}
 			if err := d.handle(ctx, req); err != nil {
 				rt.Log(ctx).Error("dispatch failed", "action", req.ActionID, "volume", req.VolumeID, "err", err)
-				failed = true
-				continue
+				continue // it comes back after the visibility timeout
 			}
 			receipts = append(receipts, m.Receipt)
 		}
-		if failed {
-			continue // the batch comes back after the visibility timeout
+		if len(receipts) == 0 {
+			continue
 		}
 		if err := queue.DeleteBatch(ctx, model.Actions, receipts); err != nil {
 			rt.Log(ctx).Warn("delete failed", "err", err)
