@@ -51,8 +51,9 @@ const (
 // A managed volume's SizeGiB, IOPS and Throughput describe its current
 // array: the member volumes whose ArrayID is the managed volume's. The
 // status writer records them from the agent's report when an action
-// succeeds; when the agent changes the array on its own, discovery brings
-// them in step. The optimizer sizes each new array from them: it keeps the
+// succeeds. When the agent grows the array on its own, discovery brings
+// SizeGiB in step, and only it: the members' IOPS and throughput do not add
+// up to the array's, because the cloud gives each at least a minimum. The optimizer sizes each new array from them: it keeps the
 // volume's IOPS and throughput, and sizes the capacity to UsedGiB.
 type Volume struct {
 	Account      string `store:"account"`
