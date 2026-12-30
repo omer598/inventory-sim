@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/agentapi"
@@ -19,6 +20,9 @@ import (
 	"inventory/infra/store"
 	"inventory/model"
 )
+
+// errChanged: the volume's record changed while a request for it was handled.
+var errChanged = errors.New("the volume's record changed meanwhile")
 
 // Dispatcher is one replica.
 type Dispatcher struct {
@@ -47,7 +51,6 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			continue
 		}
 		var receipts []string
-		failed := false
 		for _, m := range msgs {
 			var req model.ActionRequest
 			if err := json.Unmarshal(m.Body, &req); err != nil {
@@ -57,13 +60,12 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			}
 			if err := d.handle(ctx, req); err != nil {
 				rt.Log(ctx).Error("dispatch failed", "action", req.ActionID, "volume", req.VolumeID, "err", err)
-				failed = true
-				continue
+				continue // it comes back after the visibility timeout
 			}
 			receipts = append(receipts, m.Receipt)
 		}
-		if failed {
-			continue // the batch comes back after the visibility timeout
+		if len(receipts) == 0 {
+			continue
 		}
 		if err := queue.DeleteBatch(ctx, model.Actions, receipts); err != nil {
 			rt.Log(ctx).Warn("delete failed", "err", err)
@@ -75,15 +77,21 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	log := rt.Log(ctx).With("action", req.ActionID, "volume", req.VolumeID)
 	vol, found, err := d.volumes.Get(ctx, req.Account, req.VolumeID)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the volume: %w", err)
 	}
 	if !found {
 		log.Info("no such volume; dropping")
 		return nil
 	}
-	want := model.StatusMonitored
-	if req.Kind == model.KindResize {
+	var want model.Status
+	switch req.Kind {
+	case model.KindOptimize:
+		want = model.StatusMonitored
+	case model.KindResize:
 		want = model.StatusManaged
+	default:
+		log.Error("unknown kind of action; dropping", "kind", req.Kind)
+		return nil
 	}
 	if vol.Status != want {
 		log.Info("volume cannot take the action; dropping", "kind", req.Kind, "status", vol.Status)
@@ -93,28 +101,37 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	// The agent runs one action per instance at a time.
 	busy, err := d.instanceBusy(ctx, req.Account, vol.AttachedTo)
 	if err != nil {
-		return err
+		return fmt.Errorf("checking whether the instance is busy: %w", err)
 	}
 	if busy {
 		req.Attempt++
 		body, _ := json.Marshal(req)
 		log.Info("instance busy; retrying later", "attempt", req.Attempt)
-		return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
+		if err := queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute}); err != nil {
+			return fmt.Errorf("sending the request again for later: %w", err)
+		}
+		return nil
 	}
-	if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
-		return err
-	} else if !connected {
+	_, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo)
+	if err != nil {
+		return fmt.Errorf("reading the connection: %w", err)
+	}
+	if !connected {
 		log.Info("agent not connected; dropping")
 		return nil
 	}
 
 	prevStatus, prevAction := vol.Status, vol.ActionID
-	vol.Status = model.StatusMigrating
-	vol.Progress = 0
-	vol.ActionID = req.ActionID
-	vol.ActionAt = rt.Now(ctx)
-	if vol, err = d.volumes.Put(ctx, vol); err != nil {
-		return err
+	// Other services, and the collector, write this record too: write only
+	// the mark, and only if the volume is still the one checked above.
+	res, err := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+		Set: store.Fields{"status": model.StatusMigrating, "progress": 0, "action_id": req.ActionID, "action_at": rt.Now(ctx)},
+		If:  []store.Cond{store.Eq("status", want), store.Eq("attached_to", vol.AttachedTo)}})
+	if err != nil {
+		return fmt.Errorf("marking the volume migrating: %w", err)
+	}
+	if !res.Matched {
+		return errChanged // the request comes back, and is judged by the new record
 	}
 
 	body, _ := json.Marshal(model.Command{ActionID: req.ActionID, Kind: req.Kind, VolumeID: req.VolumeID,
@@ -125,16 +142,18 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		return nil
 	}
 	// The agent did not take it: undo the mark so the volume can be picked again.
-	vol.Status = prevStatus
-	vol.ActionID = prevAction
-	if _, uerr := d.volumes.Put(ctx, vol); uerr != nil {
-		return uerr
+	// If the mark is gone, the action's end was recorded meanwhile: it stays.
+	_, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+		Set: store.Fields{"status": prevStatus, "action_id": prevAction},
+		If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)}})
+	if uerr != nil {
+		return fmt.Errorf("undoing the mark after a failed post (%v): %w", err, uerr)
 	}
 	if errors.Is(err, agentapi.ErrGone) {
 		log.Info("agent gone; dropping")
 		return nil
 	}
-	return err
+	return fmt.Errorf("posting the command to the agent: %w", err)
 }
 
 // instanceBusy reports whether another volume on the instance is migrating.

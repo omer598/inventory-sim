@@ -1,19 +1,31 @@
 // Package discovery keeps the inventory in step with the cloud.
 //
-// Every 10 minutes, for each account, it lists every volume in every
-// region the account uses, writes a record for each one, and then marks
-// deleted the records of volumes it did not see. Last, it brings each
-// managed volume's totals in step with its array.
+// Every 10 minutes, for each account, it reads the account's live records,
+// lists every volume in every region the account uses, and compares the two
+// in memory. It writes only what differs: new volumes, changed fields,
+// volumes that are gone, and managed volumes whose size or instance is out of
+// step with their array.
 //
 // Between runs, it refreshes one managed volume's array when the status
-// writer asks: it lists the volume's members, writes their records, and
-// brings the volume's totals in step.
+// writer asks: it describes the volume's members by id, completes their
+// records, and brings the volume's size in step.
+//
+// It also ends actions whose end was never recorded, which would leave their
+// volume migrating for good: see recover.go.
+//
+// Every write names only the fields it changes and is conditional on the
+// values the comparison was based on, so it never undoes what another
+// service, or the other replica, wrote in the meantime. A write that loses
+// such a race is dropped: the next run compares again. A volume that did not
+// change is not written at all: every write moves updated_at, and the
+// billing export bills the records whose updated_at moved.
 package discovery
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/cloud"
@@ -51,290 +63,219 @@ func (d *Discovery) Run(ctx context.Context) error {
 			var job model.Job
 			if err := json.Unmarshal(m.Body, &job); err != nil {
 				rt.Log(ctx).Error("bad job", "err", err)
-				_ = queue.Delete(ctx, model.DiscoveryJobs, m.Receipt)
+				d.done(ctx, model.DiscoveryJobs, m)
 				continue
 			}
-			if err := d.discover(ctx, job.Account, scope{}); err != nil {
+			if err := d.discover(ctx, job.Account); err != nil {
 				// Leave the job: it comes back after the visibility timeout.
 				rt.Log(ctx).Error("discovery failed", "account", job.Account, "err", err)
 				continue
 			}
-			if err := queue.Delete(ctx, model.DiscoveryJobs, m.Receipt); err != nil {
-				rt.Log(ctx).Warn("delete job failed", "err", err)
-			}
+			d.done(ctx, model.DiscoveryJobs, m)
 		}
 	}
 }
 
-// refreshes takes refresh requests until the simulation ends.
-func (d *Discovery) refreshes(ctx context.Context) {
-	for {
-		msgs, err := queue.Receive(ctx, model.DiscoveryRefresh, 10, 20*time.Second)
-		if err != nil {
-			rt.Log(ctx).Warn("receive failed", "err", err)
-			_ = rt.Sleep(ctx, time.Second)
-			continue
-		}
-		for _, m := range msgs {
-			var r model.Refresh
-			if err := json.Unmarshal(m.Body, &r); err != nil {
-				rt.Log(ctx).Error("bad refresh", "err", err)
-				_ = queue.Delete(ctx, model.DiscoveryRefresh, m.Receipt)
-				continue
-			}
-			if err := d.discover(ctx, r.Account, scope{region: r.Region, source: r.VolumeID}); err != nil {
-				rt.Log(ctx).Error("refresh failed", "account", r.Account, "volume", r.VolumeID, "err", err)
-				continue
-			}
-			if err := queue.Delete(ctx, model.DiscoveryRefresh, m.Receipt); err != nil {
-				rt.Log(ctx).Warn("delete refresh failed", "err", err)
-			}
-		}
+// done deletes a handled message.
+func (d *Discovery) done(ctx context.Context, name string, m queue.Message) {
+	err := retry(ctx, func() error { return queue.Delete(ctx, name, m.Receipt) })
+	if err != nil {
+		rt.Log(ctx).Warn("delete message failed", "queue", name, "err", err)
 	}
 }
 
-// scope narrows a run to one managed volume's array. The zero scope is the
-// whole account.
-type scope struct {
-	region string // only this region
-	source string // only the members of this managed volume
-}
-
-func (d *Discovery) discover(ctx context.Context, account string, sc scope) error {
+// discover brings one account's records in step with the cloud.
+func (d *Discovery) discover(ctx context.Context, account string) error {
 	start := rt.Now(ctx)
 	log := rt.Log(ctx).With("account", account)
-	if sc.source != "" {
-		log = log.With("refresh", sc.source)
-	}
 	log.Info("discovery started")
 
-	regions := []string{sc.region}
-	if sc.region == "" {
+	var regions []string
+	err := retry(ctx, func() error {
 		var err error
-		if regions, err = cloud.Regions(ctx, account); err != nil {
-			return err
-		}
-	}
-	var scanned []string
-	seen := 0
-	for _, region := range regions {
-		n, err := d.scanRegion(ctx, account, region, sc.source)
-		if err != nil {
-			log.Warn("region scan failed", "region", region, "err", err)
-		}
-		seen += n
-		scanned = append(scanned, region)
-	}
-	deleted := 0
-	if sc.source == "" { // a refresh saw one array, not the region
-		var err error
-		if deleted, err = d.sweep(ctx, account, scanned, start); err != nil {
-			return err
-		}
-	}
-	updated, err := d.totals(ctx, account, sc.source)
-	if err != nil {
+		regions, err = cloud.Regions(ctx, account)
 		return err
+	})
+	if err != nil {
+		return fmt.Errorf("listing the regions: %w", err)
 	}
-	log.Info("discovery done", "volumes", seen, "deleted", deleted, "totals", updated, "took", rt.Now(ctx).Sub(start))
+
+	// The records come before the listing. A record this run knows about
+	// and the listing lacks then existed before the listing did.
+	recs, err := d.liveRecords(ctx, account)
+	if err != nil {
+		return fmt.Errorf("reading the live records: %w", err)
+	}
+	readTook := rt.Now(ctx).Sub(start)
+
+	scans, err := scanRegions(ctx, account, regions)
+	if err != nil {
+		return fmt.Errorf("scanning the regions: %w", err)
+	}
+	inv := newInventory(recs)
+	skipped := 0
+	var failed error // the first failure that may pass
+	for _, s := range scans {
+		if s.err != nil {
+			// Its volumes are unknown, not gone: this run leaves them alone.
+			skipped++
+			if errors.Is(s.err, cloud.ErrUnauthorized) {
+				log.Info("no access to region", "region", s.region)
+				continue
+			}
+			log.Warn("region not scanned", "region", s.region, "err", s.err)
+			if failed == nil {
+				failed = s.err
+			}
+			continue
+		}
+		inv.addScan(s)
+	}
+	if len(regions) > 0 && skipped == len(regions) {
+		if failed != nil {
+			return fmt.Errorf("no region could be scanned: %w", failed)
+		}
+		// Trying again would not help: the next run sees whether access is back.
+		log.Warn("no access to any region", "regions", len(regions))
+		return nil
+	}
+	scanTook := rt.Now(ctx).Sub(start) - readTook
+
+	// Listed volumes without a live record are new, or recorded since, or
+	// recorded as deleted.
+	others, err := d.recordsByID(ctx, account, inv.unknownIDs())
+	if err != nil {
+		return fmt.Errorf("reading the records of new volumes: %w", err)
+	}
+	inv.addRecords(others)
+	for _, r := range others { // liveRecords reads only the statuses it knows
+		if !r.Status.Known() {
+			log.Error("record with an unknown status; leaving it alone", "volume", r.ID, "status", r.Status)
+		}
+	}
+
+	conns, err := d.connected(ctx, account)
+	if err != nil {
+		return fmt.Errorf("reading the connections: %w", err)
+	}
+	saved, err := d.save(ctx, account, inv, inv.vols, conns)
+	if err != nil {
+		return fmt.Errorf("saving the volumes: %w", err)
+	}
+	deleted, err := d.sweep(ctx, account, inv)
+	if err != nil {
+		return fmt.Errorf("marking gone volumes deleted: %w", err)
+	}
+	vanished, err := d.sweepReplaced(ctx, account, inv)
+	if err != nil {
+		return fmt.Errorf("marking replaced volumes deleted: %w", err)
+	}
+	deleted += vanished
+	recovered, err := d.recoverActions(ctx, account, inv)
+	if err != nil {
+		return fmt.Errorf("ending overdue actions: %w", err)
+	}
+	if err := d.dropLostMembers(ctx, account, inv); err != nil {
+		return fmt.Errorf("correcting arrays that lost members: %w", err)
+	}
+	resized, err := d.write(ctx, inv.totalsOps(account))
+	if err != nil {
+		return fmt.Errorf("updating the arrays' totals: %w", err)
+	}
+	log.Info("discovery done", "volumes", len(inv.vols), "saved", saved, "deleted", deleted, "resized", resized, "recovered", recovered,
+		"regions", len(regions), "skipped", skipped, "read", readTook, "scan", scanTook, "took", rt.Now(ctx).Sub(start))
 	return nil
 }
 
-// scanRegion records every volume in one region, or only the members of
-// source. It returns how many it saw.
-func (d *Discovery) scanRegion(ctx context.Context, account, region, source string) (int, error) {
-	seen := 0
-	token := ""
-	for {
-		var vols []cloud.Volume
-		var next string
-		err := retry(ctx, func() error {
-			var err error
-			if source != "" {
-				vols, next, err = cloud.DescribeVolumesByTags(ctx, account, region, map[string]string{cloud.TagSource: source}, cloud.Page{NextToken: token})
-			} else {
-				vols, next, err = cloud.DescribeVolumes(ctx, account, region, nil, cloud.Page{NextToken: token})
-			}
-			return err
-		})
-		if errors.Is(err, cloud.ErrUnauthorized) {
-			return 0, nil // the account does not let us into this region
+// save writes the volumes that are new or differ from their records, and
+// returns how many it wrote.
+func (d *Discovery) save(ctx context.Context, account string, inv *inventory, vols []cloud.Volume, conns map[string]bool) (int, error) {
+	var changed []cloud.Volume
+	for _, v := range vols {
+		if _, ok := inv.saveOp(account, v, conns); ok {
+			changed = append(changed, v)
 		}
+	}
+	saved := 0
+	for len(changed) > 0 {
+		n := min(len(changed), store.MaxBulkOps)
+		batch := changed[:n]
+		changed = changed[n:]
+		// An agent may have connected or left since conns was read. Read
+		// the connections these volumes depend on again, right before the
+		// write, so it does not undo what the connections service did.
+		fresh, err := d.connectedTo(ctx, account, attachedTo(batch))
 		if err != nil {
-			return seen, err
+			return saved, fmt.Errorf("reading the connections again: %w", err)
 		}
-		for _, v := range vols {
-			if err := d.record(ctx, account, v); err != nil {
-				return seen, err
+		var ops []store.Op
+		for _, v := range batch {
+			if op, ok := inv.saveOp(account, v, fresh); ok {
+				ops = append(ops, op)
 			}
-			seen++
 		}
-		if next == "" {
-			return seen, nil
-		}
-		token = next
-	}
-}
-
-// record writes the record of one volume.
-func (d *Discovery) record(ctx context.Context, account string, v cloud.Volume) error {
-	instanceType := ""
-	if v.AttachedTo != "" {
-		var insts []cloud.Instance
-		err := retry(ctx, func() error {
-			var err error
-			insts, _, err = cloud.DescribeInstances(ctx, account, v.Region, []string{v.AttachedTo}, cloud.Page{})
-			return err
-		})
+		w, err := d.write(ctx, ops)
+		saved += w
 		if err != nil {
-			return err
-		}
-		if len(insts) > 0 {
-			instanceType = insts[0].Type
+			return saved, err
 		}
 	}
-
-	rec, found, err := d.volumes.Get(ctx, account, v.ID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		rec = model.Volume{Account: account, ID: v.ID}
-	}
-	rec.Region = v.Region
-	rec.SizeGiB = v.SizeGiB
-	rec.Type = v.Type
-	rec.IOPS = v.IOPS
-	rec.Throughput = v.Throughput
-	rec.AttachedTo = v.AttachedTo
-	rec.InstanceType = instanceType
-	if src := v.Tags[cloud.TagSource]; src != "" {
-		rec.SourceID = src
-		rec.ArrayID = v.Tags[cloud.TagArray]
-	}
-	status, err := d.status(ctx, account, rec, v)
-	if err != nil {
-		return err
-	}
-	rec.Status = status
-	_, err = d.volumes.Put(ctx, rec)
-	return err
+	return saved, nil
 }
 
-// status decides a volume's status from what the cloud and the store say.
-func (d *Discovery) status(ctx context.Context, account string, rec model.Volume, v cloud.Volume) (model.Status, error) {
-	switch {
-	case v.Tags[cloud.TagSource] != "":
-		return model.StatusMember, nil
-	case rec.Status == model.StatusMigrating || rec.Status == model.StatusManaged:
-		return rec.Status, nil // the platform is working on it: not ours to change
-	case v.AttachedTo == "":
-		return model.StatusDetached, nil
-	}
-	_, connected, err := d.connections.Get(ctx, account, v.AttachedTo)
+// sweep marks deleted the records whose volumes are gone from the cloud.
+func (d *Discovery) sweep(ctx context.Context, account string, inv *inventory) (int, error) {
+	// Few records are missing from the listing, so they are read again in
+	// full rather than reading every record's region up front.
+	recs, err := d.recordsByID(ctx, account, inv.unlistedIDs())
 	if err != nil {
-		return "", err
-	}
-	if connected {
-		return model.StatusMonitored, nil
-	}
-	return model.StatusUnmonitored, nil
-}
-
-// sweep marks deleted the records, in the scanned regions, that this run
-// did not write: their volumes are gone from the cloud.
-func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, start time.Time) (int, error) {
-	inScan := map[string]bool{}
-	for _, r := range scanned {
-		inScan[r] = true
+		return 0, fmt.Errorf("reading the unlisted records: %w", err)
 	}
 	deleted := 0
-	after := ""
-	for {
-		recs, next, err := d.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Limit: 500, After: after})
-		if err != nil {
-			return deleted, err
-		}
-		for _, rec := range recs {
-			if !inScan[rec.Region] {
-				continue
-			}
-			switch rec.Status {
-			case model.StatusDeleted, model.StatusMigrating, model.StatusManaged:
-				continue // a managed volume's cloud volume is gone by design
-			}
-			if rec.UpdatedAt.Before(start) {
-				rec.Status = model.StatusDeleted
-				if _, err := d.volumes.Put(ctx, rec); err != nil {
-					return deleted, err
-				}
-				deleted++
-			}
-		}
-		if next == "" {
-			return deleted, nil
-		}
-		after = next
-	}
-}
-
-// totals sets each managed volume's size, IOPS and throughput to the sums
-// over its members: every managed volume's, or only source's.
-func (d *Discovery) totals(ctx context.Context, account, source string) (int, error) {
-	where := []store.Cond{store.Eq("account", account), store.Eq("status", model.StatusManaged)}
-	if source != "" {
-		where = append(where, store.Eq("id", source))
-	}
-	updated := 0
-	after := ""
-	for {
-		vols, next, err := d.volumes.Find(ctx, store.Query{Where: where, Limit: 500, After: after})
-		if err != nil {
-			return updated, err
-		}
-		for _, vol := range vols {
-			members, _, err := d.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("source_id", vol.ID)}, Limit: 100})
+	for _, region := range inv.regions {
+		missing := missingFrom(region, recs)
+		for len(missing) > 0 {
+			n := min(len(missing), cloud.MaxIDs)
+			batch := missing[:n]
+			missing = missing[n:]
+			// Ask for them by name before giving them up: a listing is read
+			// page by page while the volumes change.
+			still, err := describeByID(ctx, account, region, recordIDs(batch))
 			if err != nil {
-				return updated, err
-			}
-			size, iops, tput := 0, 0, 0
-			for _, m := range members {
-				if m.Status != model.StatusMember {
-					continue
+				if errors.Is(err, rt.ErrJobTimeout) {
+					return deleted, fmt.Errorf("confirming that volumes in %s are gone: %w", region, err)
 				}
-				size += m.SizeGiB
-				iops += m.IOPS
-				tput += m.Throughput
+				rt.Log(ctx).Warn("sweep skipped", "account", account, "region", region, "err", err)
+				break
 			}
-			if size == 0 || (size == vol.SizeGiB && iops == vol.IOPS && tput == vol.Throughput) {
-				continue
+			w, err := d.write(ctx, deleteOps(account, batch, still))
+			deleted += w
+			if err != nil {
+				return deleted, err
 			}
-			vol.SizeGiB, vol.IOPS, vol.Throughput = size, iops, tput
-			if _, err := d.volumes.Put(ctx, vol); err != nil {
-				return updated, err
-			}
-			updated++
 		}
-		if next == "" {
-			return updated, nil
-		}
-		after = next
 	}
+	return deleted, nil
 }
 
-// retry retries throttled and failed cloud calls a few times.
-func retry(ctx context.Context, fn func() error) error {
-	wait := 500 * time.Millisecond
-	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		err = fn()
-		if !errors.Is(err, cloud.ErrThrottled) && !errors.Is(err, cloud.ErrUnavailable) {
-			return err
-		}
-		if err := rt.Sleep(ctx, wait); err != nil {
-			return err
-		}
-		wait *= 2
+// dropLostMembers corrects the member count of the arrays that lost a member
+// for good. Until then they look like arrays the listing does not show in
+// full, whose sizes totalsOps leaves alone. It runs after sweep, which
+// confirms that a volume is gone before it marks its record deleted.
+func (d *Discovery) dropLostMembers(ctx context.Context, account string, inv *inventory) error {
+	short := inv.shortArrays()
+	if len(short) == 0 {
+		return nil
 	}
+	members, err := findIn(ctx, d.volumes, []string{"id", "source_id", "array_id", "status"}, account, "source_id", short)
+	if err != nil {
+		return fmt.Errorf("reading the members: %w", err)
+	}
+	ops, ids := inv.lostMemberOps(account, members)
+	if len(ops) == 0 {
+		return nil
+	}
+	rt.Log(ctx).Warn("arrays lost members", "account", account, "volumes", ids)
+	_, err = d.write(ctx, ops)
 	return err
 }

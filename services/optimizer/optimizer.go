@@ -13,6 +13,7 @@ package optimizer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"time"
 
@@ -47,8 +48,12 @@ func (o *Optimizer) Run(ctx context.Context) error {
 		}
 		for _, m := range msgs {
 			var job model.Job
-			if err := json.Unmarshal(m.Body, &job); err == nil {
-				if err := o.run(ctx, job.Account); err != nil {
+			err := json.Unmarshal(m.Body, &job)
+			if err != nil {
+				rt.Log(ctx).Error("bad job", "err", err) // nothing to run for it: deleted below
+			} else {
+				err = o.run(ctx, job.Account)
+				if err != nil {
 					rt.Log(ctx).Error("optimizer failed", "account", job.Account, "err", err)
 					continue
 				}
@@ -61,12 +66,23 @@ func (o *Optimizer) Run(ctx context.Context) error {
 }
 
 func (o *Optimizer) run(ctx context.Context, account string) error {
+	cfg, found, err := o.accounts.Get(ctx, account, account)
+	if err != nil {
+		return fmt.Errorf("reading the account's settings: %w", err)
+	}
+	if !found || !cfg.AutoOptimize {
+		rt.Log(ctx).Info("optimizer is off", "account", account)
+		return nil
+	}
+	// The fields used below, and no others: the records are most of what the
+	// services read from the store.
+	fields := []string{"id", "status", "size_gib", "iops", "throughput", "attached_to", "used_gib"}
 	var vols []model.Volume
 	after := ""
 	for {
-		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Limit: 1000, After: after})
+		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Fields: fields, Limit: 1000, After: after})
 		if err != nil {
-			return err
+			return fmt.Errorf("reading the account's volumes: %w", err)
 		}
 		vols = append(vols, page...)
 		if next == "" {
@@ -76,13 +92,6 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 	}
 	picked, resized := 0, 0
 	for _, v := range vols {
-		cfg, found, err := o.accounts.Get(ctx, account, account)
-		if err != nil {
-			return err
-		}
-		if !found || !cfg.AutoOptimize {
-			break
-		}
 		req := model.ActionRequest{ActionID: rt.NewID(ctx, "act"), Account: account, VolumeID: v.ID,
 			IOPS: v.IOPS, Throughput: v.Throughput, RequestedAt: rt.Now(ctx)}
 		switch {
@@ -104,7 +113,7 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 		}
 		body, _ := json.Marshal(req)
 		if err := queue.Send(ctx, model.Actions, queue.Entry{Body: body}); err != nil {
-			return err
+			return fmt.Errorf("requesting %s of volume %s: %w", req.Kind, v.ID, err)
 		}
 	}
 	rt.Log(ctx).Info("optimizer done", "account", account, "optimize", picked, "resize", resized, "volumes", len(vols))
