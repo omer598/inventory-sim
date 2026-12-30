@@ -84,8 +84,11 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		// volume its agent reported on in the last two minutes keeps its
 		// status, so a reconnect does not flap it.
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusMonitored, model.StatusUnmonitored, rt.Now(ctx).Add(-2*time.Minute))
+	default:
+		// It would be unknown again: do not have it delivered forever.
+		rt.Log(ctx).Error("unknown kind of connection event; dropping", "kind", ev.Kind, "account", ev.Account, "instance", ev.Instance)
+		return nil
 	}
-	return nil
 }
 
 // connect records the connection, unless the record is already of this one or

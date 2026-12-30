@@ -82,9 +82,15 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		log.Info("no such volume; dropping")
 		return nil
 	}
-	want := model.StatusMonitored
-	if req.Kind == model.KindResize {
+	var want model.Status
+	switch req.Kind {
+	case model.KindOptimize:
+		want = model.StatusMonitored
+	case model.KindResize:
 		want = model.StatusManaged
+	default:
+		log.Error("unknown kind of action; dropping", "kind", req.Kind)
+		return nil
 	}
 	if vol.Status != want {
 		log.Info("volume cannot take the action; dropping", "kind", req.Kind, "status", vol.Status)

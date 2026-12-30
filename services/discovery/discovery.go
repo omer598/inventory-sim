@@ -147,6 +147,11 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 		return err
 	}
 	inv.addRecords(others)
+	for _, r := range others { // liveRecords reads only the statuses it knows
+		if !r.Status.Known() {
+			log.Error("record with an unknown status; leaving it alone", "volume", r.ID, "status", r.Status)
+		}
+	}
 
 	conns, err := d.connected(ctx, account)
 	if err != nil {

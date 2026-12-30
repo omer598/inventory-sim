@@ -83,7 +83,7 @@ func (inv *inventory) saveOp(account string, v cloud.Volume, conns map[string]bo
 		return store.PutOp(rec, store.Missing("rev")), true
 	}
 	rec := inv.recs[i]
-	if ownedByArray(rec) || (rec.Status == model.StatusDeleted && v.State == "deleting") {
+	if !rec.Status.Known() || ownedByArray(rec) || (rec.Status == model.StatusDeleted && v.State == "deleting") {
 		return store.Op{}, false
 	}
 	set, conds := diff(rec, inv.want(rec, v, conns))
@@ -139,7 +139,7 @@ func (inv *inventory) attach(rec *model.Volume, instance string) {
 		rec.InstanceType = t
 	} else if rec.AttachedTo != instance {
 		rec.InstanceType = "" // not attached, or to an instance not listed yet
-	}
+	} // else the instance is the same and was not listed: its type stays
 	rec.AttachedTo = instance
 }
 
@@ -194,10 +194,13 @@ func (inv *inventory) unlistedIDs() []string {
 // A managed volume's is gone by design.
 func hasVolume(r model.Volume) bool {
 	switch r.Status {
+	case model.StatusUnmonitored, model.StatusMonitored, model.StatusDetached, model.StatusMember:
+		return true
 	case model.StatusDeleted, model.StatusMigrating, model.StatusManaged:
 		return false
+	default: // unknown: nothing says that it can be deleted
+		return false
 	}
-	return true
 }
 
 // missingFrom returns the unlisted records whose volumes should be in region.

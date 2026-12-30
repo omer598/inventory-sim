@@ -46,6 +46,17 @@ const (
 	StatusDeleted Status = "deleted"
 )
 
+// Known reports whether s is one of the statuses above. Add a new one here
+// too: discovery leaves a record alone when it does not know its status.
+func (s Status) Known() bool {
+	switch s {
+	case StatusUnmonitored, StatusMonitored, StatusDetached, StatusMigrating, StatusManaged, StatusMember, StatusDeleted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Volume is a volume record, keyed by (Account, ID).
 //
 // A managed volume's SizeGiB, IOPS and Throughput describe its current

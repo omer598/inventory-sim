@@ -139,6 +139,7 @@ func (d *Discovery) write(ctx context.Context, ops []store.Op) (int, error) {
 					again, failed = append(again, batch[i]), r.Err
 				case r.Matched || r.Inserted:
 					written++
+				default: // an update whose conditions no longer hold: dropped
 				}
 			}
 			batch = again

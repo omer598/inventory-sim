@@ -92,20 +92,6 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Info("progress of an action that already succeeded; dropping")
 		return nil
 	}
-	// Record the members as soon as the agent reports them, once.
-	for _, id := range rep.Members {
-		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
-			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID}
-		if _, err := w.volumes.Put(ctx, member, store.Missing("rev")); err != nil && !errors.Is(err, store.ErrConditionFailed) {
-			return err
-		}
-	}
-	// Other services, and the collector, write this record too: write only
-	// what the report says, and only if no other action or status came between.
-	unchanged := []store.Cond{store.Eq("status", vol.Status)}
-	if vol.ActionID != "" { // the field may be absent
-		unchanged = append(unchanged, store.Eq("action_id", vol.ActionID))
-	}
 	var set store.Fields
 	switch rep.State {
 	case model.ReportRunning:
@@ -113,10 +99,6 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	case model.ReportSucceeded:
 		set = store.Fields{"status": model.StatusManaged, "progress": 100, "array_id": rep.ActionID, "members": len(rep.Members),
 			"size_gib": rep.SizeGiB, "iops": rep.IOPS, "throughput": rep.Throughput}
-		vol.ArrayID = rep.ActionID
-		if err := w.retire(ctx, vol); err != nil {
-			return err
-		}
 	case model.ReportFailed, model.ReportRejected, model.ReportPending:
 		// The volume goes back to what it was; the optimizer asks again.
 		log.Info("action did not run", "reason", rep.Reason)
@@ -125,8 +107,27 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 			set["status"] = model.StatusManaged
 		}
 	default:
-		log.Warn("unknown report state; dropping")
+		log.Error("unknown report state; dropping")
 		return nil
+	}
+	// Record the members as soon as the agent reports them, once.
+	for _, id := range rep.Members {
+		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
+			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID}
+		if _, err := w.volumes.Put(ctx, member, store.Missing("rev")); err != nil && !errors.Is(err, store.ErrConditionFailed) {
+			return err
+		}
+	}
+	if rep.State == model.ReportSucceeded {
+		if err := w.retire(ctx, vol, rep.ActionID); err != nil {
+			return err
+		}
+	}
+	// Other services, and the collector, write this record too: write only
+	// what the report says, and only if no other action or status came between.
+	unchanged := []store.Cond{store.Eq("status", vol.Status)}
+	if vol.ActionID != "" { // the field may be absent
+		unchanged = append(unchanged, store.Eq("action_id", vol.ActionID))
 	}
 	res, err := w.volumes.Update(ctx, vol.Account, vol.ID, store.Update{Set: set, If: unchanged})
 	if err != nil {
@@ -147,14 +148,15 @@ func didNotRun(state string) bool {
 	return state == model.ReportFailed || state == model.ReportRejected || state == model.ReportPending
 }
 
-// retire marks deleted the members of the arrays vol's new array replaced.
-func (w *StatusWriter) retire(ctx context.Context, vol model.Volume) error {
+// retire marks deleted the members of the arrays that array, vol's new one,
+// replaced.
+func (w *StatusWriter) retire(ctx context.Context, vol model.Volume, array string) error {
 	members, _, err := w.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", vol.Account), store.Eq("source_id", vol.ID)}, Limit: 1000})
 	if err != nil {
 		return err
 	}
 	for _, m := range members {
-		if m.Status != model.StatusMember || m.ArrayID == vol.ArrayID {
+		if m.Status != model.StatusMember || m.ArrayID == array {
 			continue
 		}
 		_, err := w.volumes.Update(ctx, m.Account, m.ID, store.Update{Set: store.Fields{"status": model.StatusDeleted},

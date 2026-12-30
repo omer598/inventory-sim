@@ -264,15 +264,18 @@ func (w *world) infra(req *wire.Request) *wire.Reply {
 		r = w.store(req.Op, req.Store)
 	case req.Queue != nil:
 		r.Queue = &wire.QueueReply{}
-		if req.Op == "queue.delete" {
+		switch req.Op {
+		case "queue.delete":
 			w.queues[req.Queue.Queue] = slices.DeleteFunc(w.queues[req.Queue.Queue], func(m *message) bool {
 				return slices.Contains(req.Queue.Receipts, m.id)
 			})
-			break
-		}
-		for _, e := range req.Queue.Entries {
-			w.enqueue(req.Queue.Queue, e.Body, w.now.Add(time.Duration(e.Delay)))
-			r.Queue.Errs = append(r.Queue.Errs, wire.Error{})
+		case "queue.send", "queue.sendbatch":
+			for _, e := range req.Queue.Entries {
+				w.enqueue(req.Queue.Queue, e.Body, w.now.Add(time.Duration(e.Delay)))
+				r.Queue.Errs = append(r.Queue.Errs, wire.Error{})
+			}
+		default:
+			w.t.Errorf("the stand-in does not know %s", req.Op)
 		}
 	case req.Cloud != nil:
 		r = w.cloud(req.Op, req.Cloud)
@@ -421,6 +424,8 @@ func (w *world) write(docs map[string]wire.Doc, o wire.BulkOp) wire.ItemResult {
 			delete(doc, k)
 		}
 		doc["account"], doc["id"] = value(o.Account), value(o.ID)
+	default:
+		w.t.Errorf("the stand-in does not know the write %q", o.Kind)
 	}
 	doc["created_at"] = value(w.now)
 	if found {
@@ -482,6 +487,8 @@ func (w *world) holds(d wire.Doc, conds []wire.Cond) bool {
 			good = ok && v.I < limit
 		case wire.OpNewerThan:
 			good = ok && v.I >= limit
+		default:
+			w.t.Errorf("the stand-in does not know the condition %v", c.Op)
 		}
 		if !good {
 			return false
@@ -500,8 +507,11 @@ func value(v any) wire.Value {
 		return wire.Value{K: wire.KString, S: rv.String()}
 	case reflect.Bool:
 		return wire.Value{K: wire.KBool, B: rv.Bool()}
+	case reflect.Int, reflect.Int64:
+		return wire.Value{K: wire.KInt, I: rv.Int()}
+	default:
+		panic(fmt.Sprintf("the stand-in cannot store a %T", v))
 	}
-	return wire.Value{K: wire.KInt, I: rv.Int()}
 }
 
 // seed stores a record as it is, a day old unless it says otherwise. Its
@@ -538,8 +548,10 @@ func (w *world) record(id string) model.Volume {
 			f.Set(reflect.ValueOf(time.Unix(0, v.I).UTC()))
 		case v.K == wire.KString:
 			f.SetString(v.S)
-		default:
+		case v.K == wire.KInt:
 			f.SetInt(v.I)
+		default:
+			w.t.Errorf("the stand-in cannot read %s of %s: kind %v", rv.Type().Field(i).Name, id, v.K)
 		}
 	}
 	return out
