@@ -160,6 +160,11 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 	if err != nil {
 		return err
 	}
+	vanished, err := d.sweepReplaced(ctx, account, inv)
+	if err != nil {
+		return err
+	}
+	deleted += vanished
 	recovered, err := d.recoverActions(ctx, account, inv)
 	if err != nil {
 		return err

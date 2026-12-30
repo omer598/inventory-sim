@@ -55,3 +55,74 @@ func TestDiscoveryTakesTheInstanceOfAManagedVolumeFromItsMembers(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoveryDeletesReplacedVolumesOfWhichNothingIsLeft(t *testing.T) {
+	members := func(w *world, act string) {
+		w.seed(model.Volumes, memberRec("m-1", "vol-1", act))
+		w.seed(model.Volumes, memberRec("m-2", "vol-1", act))
+	}
+	for _, tc := range []struct {
+		name string
+		prep func(*world)
+		want model.Status
+	}{
+		{"managed", func(w *world) {
+			w.seed(model.Volumes, managed("vol-1", "act-1"))
+			members(w, "act-1")
+		}, model.StatusDeleted},
+		{"optimize overdue", func(w *world) {
+			w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", stuck))
+		}, model.StatusDeleted},
+		{"resize overdue", func(w *world) {
+			w.seed(model.Volumes, w.migrating("vol-1", "act-1", "act-2", stuck))
+			members(w, "act-1")
+		}, model.StatusDeleted},
+		{"optimize still young", func(w *world) {
+			w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", 10*time.Minute))
+		}, model.StatusMigrating},
+		{"managed, members never recorded", func(w *world) {
+			w.seed(model.Volumes, managed("vol-1", "act-1"))
+		}, model.StatusManaged},
+		{"managed, members just built", func(w *world) {
+			w.seed(model.Volumes, managed("vol-1", "act-1"))
+			for _, id := range []string{"m-1", "m-2"} {
+				m := memberRec(id, "vol-1", "act-1")
+				m.CreatedAt = w.now
+				w.seed(model.Volumes, m)
+			}
+		}, model.StatusManaged},
+		{"optimize overdue, new members just built", func(w *world) {
+			w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", stuck))
+			m := memberRec("m-1", "vol-1", "act-1")
+			m.CreatedAt = w.now
+			w.seed(model.Volumes, m)
+		}, model.StatusMigrating},
+		{"a listing misses the original", func(w *world) {
+			w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", stuck))
+			w.vols = []wire.CloudVolume{vol("vol-1")}
+			w.unlisted["vol-1"] = true
+		}, model.StatusMigrating},
+		{"a listing misses the array", func(w *world) {
+			w.seed(model.Volumes, managed("vol-1", "act-1"))
+			for _, id := range []string{"m-1", "m-2"} { // recorded as deleted by mistake
+				m := memberRec(id, "vol-1", "act-1")
+				m.Status = model.StatusDeleted
+				w.seed(model.Volumes, m)
+				w.vols = append(w.vols, member(id, "vol-1", "act-1"))
+				w.unlisted[id] = true
+			}
+		}, model.StatusManaged},
+		{"region not listed", func(w *world) {
+			w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", stuck))
+			w.regions = []string{"r1", "r2"}
+			w.regionErr["r1"] = wire.ErrCodeUnavailable
+		}, model.StatusMigrating},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := account(t)
+			tc.prep(w)
+			w.discover()
+			w.wantStatus("vol-1", tc.want)
+		})
+	}
+}
