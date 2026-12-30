@@ -278,6 +278,21 @@ func TestDiscoveryLeavesTotalsOfAnIncompleteArray(t *testing.T) {
 	}
 }
 
+// A member that is gone for good must not freeze the size of its array.
+func TestDiscoveryArrayThatLostAMember(t *testing.T) {
+	w := account(t)
+	w.seed(model.Volumes, managed("vol-1", "act-1"))
+	w.seed(model.Volumes, memberRec("m-1", "vol-1", "act-1"))
+	w.seed(model.Volumes, memberRec("m-2", "vol-1", "act-1"))
+	w.vols = []wire.CloudVolume{member("m-1", "vol-1", "act-1")}
+	w.send(model.DiscoveryJobs, 0, model.Job{Account: acct})
+	w.run(5*time.Minute, discoverySvc)
+	w.wantStatus("m-2", model.StatusDeleted)
+	if r := w.record("vol-1"); r.SizeGiB != 50 || r.Members != 1 || r.Status != model.StatusManaged {
+		t.Errorf("size %d, %d members, status %q: want 50, 1, managed", r.SizeGiB, r.Members, r.Status)
+	}
+}
+
 func TestDiscoveryDoesNotDescribeAnArrayByItsOldVolume(t *testing.T) {
 	w := account(t)
 	w.seed(model.Volumes, managed("vol-1", "act-1"))

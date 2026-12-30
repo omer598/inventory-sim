@@ -141,6 +141,7 @@ func TestTotals(t *testing.T) {
 		{"old array still listed", managed(60), []cloud.Volume{a, b, old}, 0},
 		{"a member not listed yet", managed(60), []cloud.Volume{a}, 0},
 		{"no members", managed(60), nil, 0},
+		{"a member taken for lost is back", managed(60), []cloud.Volume{a, b, member("d", "s", "new", 30)}, 1},
 	} {
 		if ops := inventoryOf(tc.recs, tc.vols...).totalsOps("acct"); len(ops) != tc.want {
 			t.Errorf("%s: %d writes, want %d", tc.name, len(ops), tc.want)

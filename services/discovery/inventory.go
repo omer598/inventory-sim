@@ -240,9 +240,53 @@ func (inv *inventory) arrays() map[[2]string]array {
 	return out
 }
 
-// complete reports whether a has every member of rec's array.
+// complete reports whether a has every member of rec's array. It can have
+// more: a member taken for lost that is back.
 func (a array) complete(rec model.Volume) bool {
-	return a.members > 0 && (rec.Members == 0 || a.members == rec.Members)
+	return a.members > 0 && (rec.Members == 0 || a.members >= rec.Members)
+}
+
+// shortArrays returns the managed volumes with some, but not all, of their
+// members listed.
+func (inv *inventory) shortArrays() []string {
+	arrays := inv.arrays()
+	var ids []string
+	for _, r := range inv.recs {
+		a := arrays[[2]string{r.ID, r.ArrayID}]
+		if r.Status == model.StatusManaged && a.members > 0 && a.members < r.Members {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
+}
+
+// lostMemberOps returns the writes that correct the member counts of the
+// short arrays whose missing members are all recorded as deleted, and those
+// arrays' ids. members are the records of the short arrays' members. The
+// counts change in inv too, so that totalsOps sees the arrays as complete.
+func (inv *inventory) lostMemberOps(account string, members []model.Volume) ([]store.Op, []string) {
+	gone := map[[2]string]int{}
+	for _, m := range members {
+		if _, listed := inv.volAt[m.ID]; !listed && m.Status == model.StatusDeleted {
+			gone[[2]string{m.SourceID, m.ArrayID}]++
+		}
+	}
+	arrays := inv.arrays()
+	var ops []store.Op
+	var ids []string
+	for _, id := range inv.shortArrays() {
+		r := &inv.recs[inv.recAt[id]]
+		k := [2]string{r.ID, r.ArrayID}
+		left := arrays[k].members
+		if left+gone[k] < r.Members {
+			continue // one is missing, and not known to be gone
+		}
+		ops = append(ops, store.UpdateOp(account, id, store.Update{Set: store.Fields{"members": left}, If: []store.Cond{
+			store.Eq("status", model.StatusManaged), store.Eq("array_id", r.ArrayID), store.Eq("members", r.Members)}}))
+		ids = append(ids, id)
+		r.Members = left
+	}
+	return ops, ids
 }
 
 // totalsOps returns the writes that bring managed volumes' sizes in step

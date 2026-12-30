@@ -164,6 +164,9 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 	if err != nil {
 		return err
 	}
+	if err := d.dropLostMembers(ctx, account, inv); err != nil {
+		return err
+	}
 	resized, err := d.write(ctx, inv.totalsOps(account))
 	if err != nil {
 		return err
@@ -242,4 +245,26 @@ func (d *Discovery) sweep(ctx context.Context, account string, inv *inventory) (
 		}
 	}
 	return deleted, nil
+}
+
+// dropLostMembers corrects the member count of the arrays that lost a member
+// for good. Until then they look like arrays the listing does not show in
+// full, whose sizes totalsOps leaves alone. It runs after sweep, which
+// confirms that a volume is gone before it marks its record deleted.
+func (d *Discovery) dropLostMembers(ctx context.Context, account string, inv *inventory) error {
+	short := inv.shortArrays()
+	if len(short) == 0 {
+		return nil
+	}
+	members, err := findIn(ctx, d.volumes, []string{"id", "source_id", "array_id", "status"}, account, "source_id", short)
+	if err != nil {
+		return err
+	}
+	ops, ids := inv.lostMemberOps(account, members)
+	if len(ops) == 0 {
+		return nil
+	}
+	rt.Log(ctx).Warn("arrays lost members", "account", account, "volumes", ids)
+	_, err = d.write(ctx, ops)
+	return err
 }
