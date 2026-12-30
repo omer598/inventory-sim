@@ -18,6 +18,10 @@ import (
 	"inventory/model"
 )
 
+// reorder is how late a connect event can be and still be mistaken for a
+// new one. Events that fail are delivered again every minute.
+const reorder = 10 * time.Minute
+
 // Connections is one replica.
 type Connections struct {
 	conns   *store.Collection[model.Connection]
@@ -85,7 +89,9 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 }
 
 // connect records the connection, unless the record is already of this one or
-// of a newer one. Both times are the same agent's clock.
+// of a newer one. Both times are the same agent's clock, which can be set
+// back between them. So an earlier time makes the event a late one only
+// shortly after the record was written, and when the times are close.
 func (c *Connections) connect(ctx context.Context, ev model.ConnectionEvent) error {
 	cur, found, err := c.conns.Get(ctx, ev.Account, ev.Instance)
 	if err != nil {
@@ -93,7 +99,8 @@ func (c *Connections) connect(ctx context.Context, ev model.ConnectionEvent) err
 	}
 	unchanged := store.Missing("rev")
 	if found {
-		if cur.ConnectionID == ev.ConnectionID || cur.ConnectedAt.After(ev.At) {
+		late := cur.ConnectedAt.After(ev.At) && cur.ConnectedAt.Sub(ev.At) < reorder && rt.Now(ctx).Sub(cur.UpdatedAt) < reorder
+		if cur.ConnectionID == ev.ConnectionID || late {
 			return nil
 		}
 		unchanged = store.Eq("rev", cur.Rev)

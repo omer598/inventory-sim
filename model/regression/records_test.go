@@ -126,3 +126,20 @@ func TestDiscoveryDeletesReplacedVolumesOfWhichNothingIsLeft(t *testing.T) {
 		})
 	}
 }
+
+// An agent whose clock was set back connects "before" its last connection.
+func TestConnectAfterTheAgentsClockWasSetBack(t *testing.T) {
+	for name, back := range map[string]time.Duration{"far": -3 * time.Hour, "a little": -61 * time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			w := account(t) // c-1 connected, and was recorded, an hour ago or more
+			w.seed(model.Volumes, rec("vol-1", model.StatusMonitored))
+			w.event(0, "connect", "c-2", back)
+			w.event(5*time.Second, "disconnect", "c-1", back)
+			w.run(time.Minute, connectionsSvc)
+			if got := w.connection(); got != "c-2" {
+				t.Errorf("connection %q, want c-2", got)
+			}
+			w.wantStatus("vol-1", model.StatusMonitored)
+		})
+	}
+}
