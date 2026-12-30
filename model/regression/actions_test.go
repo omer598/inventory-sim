@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"inventory/infra/wire"
 	"inventory/model"
 )
 
@@ -79,5 +80,80 @@ func TestOptimizerRequests(t *testing.T) {
 	w.optimize(false)
 	if got := w.requests(); len(got) != 0 {
 		t.Errorf("requests for an account that has it off: %v", got)
+	}
+}
+
+// Dispatcher.
+
+// request asks for an action on each of these volumes, act-<volume>.
+func (w *world) request(ids ...string) {
+	for _, id := range ids {
+		w.send(model.Actions, 0, model.ActionRequest{ActionID: "act-" + id, Account: acct, VolumeID: id, Kind: model.KindOptimize, SizeGiB: 50, IOPS: 3000, Throughput: 125})
+	}
+}
+
+func TestDispatcherKeepsConcurrentWrites(t *testing.T) {
+	w := account(t)
+	w.seed(model.Volumes, rec("vol-1", model.StatusMonitored))
+	w.writeDuring(wire.Doc{"used_gib": value(77), "size_gib": value(200)})
+	w.request("vol-1")
+	w.run(30*time.Second, dispatcherSvc)
+	r := w.record("vol-1")
+	if r.UsedGiB != 77 || r.SizeGiB != 200 {
+		t.Errorf("used %d, size %d: want 77, 200", r.UsedGiB, r.SizeGiB)
+	}
+	if r.Status != model.StatusMigrating || r.ActionID != "act-vol-1" || r.ActionAt.IsZero() || len(w.posts) != 1 {
+		t.Errorf("not dispatched: status %q, action %q, %d posts", r.Status, r.ActionID, len(w.posts))
+	}
+}
+
+// The other replica, or the customer, got to the volume first.
+func TestDispatcherDoesNotStartOnAVolumeThatChanged(t *testing.T) {
+	for name, change := range map[string]wire.Doc{
+		"another action": {"status": value(model.StatusMigrating), "action_id": value("act-other")},
+		"detached":       {"status": value(model.StatusDetached), "attached_to": value("")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := account(t)
+			w.seed(model.Volumes, rec("vol-1", model.StatusMonitored))
+			w.writeDuring(change)
+			w.request("vol-1")
+			w.run(3*time.Minute, dispatcherSvc)
+			if r := w.record("vol-1"); r.Status != model.Status(change["status"].S) || r.ActionID != change["action_id"].S || len(w.posts) != 0 {
+				t.Errorf("status %q, action %q, %d posts", r.Status, r.ActionID, len(w.posts))
+			}
+			if n := len(w.queues[model.Actions]); n != 0 {
+				t.Errorf("%d requests left on the queue", n)
+			}
+		})
+	}
+}
+
+func TestDispatcherUndoesOnlyItsOwnMark(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change wire.Doc
+		status model.Status
+		action string
+	}{
+		{"the collector wrote", wire.Doc{"used_gib": value(77)}, model.StatusMonitored, ""},
+		{"the action ended", wire.Doc{"used_gib": value(77), "status": value(model.StatusManaged), "array_id": value("act-vol-1")}, model.StatusManaged, "act-vol-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := account(t)
+			w.seed(model.Volumes, rec("vol-1", model.StatusMonitored))
+			w.after = func(req *wire.Request) string {
+				if req.Agent == nil {
+					return ""
+				}
+				w.set("vol-1", tc.change)
+				return wire.ErrCodeGone
+			}
+			w.request("vol-1")
+			w.run(30*time.Second, dispatcherSvc)
+			if r := w.record("vol-1"); r.Status != tc.status || r.ActionID != tc.action || r.UsedGiB != 77 {
+				t.Errorf("status %q, action %q, used %d: want %q, %q, 77", r.Status, r.ActionID, r.UsedGiB, tc.status, tc.action)
+			}
+		})
 	}
 }

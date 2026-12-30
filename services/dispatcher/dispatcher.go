@@ -20,6 +20,9 @@ import (
 	"inventory/model"
 )
 
+// errChanged: the volume's record changed while a request for it was handled.
+var errChanged = errors.New("the volume's record changed meanwhile")
+
 // Dispatcher is one replica.
 type Dispatcher struct {
 	volumes     *store.Collection[model.Volume]
@@ -109,12 +112,16 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	}
 
 	prevStatus, prevAction := vol.Status, vol.ActionID
-	vol.Status = model.StatusMigrating
-	vol.Progress = 0
-	vol.ActionID = req.ActionID
-	vol.ActionAt = rt.Now(ctx)
-	if vol, err = d.volumes.Put(ctx, vol); err != nil {
+	// Other services, and the collector, write this record too: write only
+	// the mark, and only if the volume is still the one checked above.
+	res, err := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+		Set: store.Fields{"status": model.StatusMigrating, "progress": 0, "action_id": req.ActionID, "action_at": rt.Now(ctx)},
+		If:  []store.Cond{store.Eq("status", want), store.Eq("attached_to", vol.AttachedTo)}})
+	if err != nil {
 		return err
+	}
+	if !res.Matched {
+		return errChanged // the request comes back, and is judged by the new record
 	}
 
 	body, _ := json.Marshal(model.Command{ActionID: req.ActionID, Kind: req.Kind, VolumeID: req.VolumeID,
@@ -125,9 +132,11 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		return nil
 	}
 	// The agent did not take it: undo the mark so the volume can be picked again.
-	vol.Status = prevStatus
-	vol.ActionID = prevAction
-	if _, uerr := d.volumes.Put(ctx, vol); uerr != nil {
+	// If the mark is gone, the action's end was recorded meanwhile: it stays.
+	_, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+		Set: store.Fields{"status": prevStatus, "action_id": prevAction},
+		If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)}})
+	if uerr != nil {
 		return uerr
 	}
 	if errors.Is(err, agentapi.ErrGone) {

@@ -11,6 +11,7 @@ import (
 	"inventory/model"
 	"inventory/services/connections"
 	"inventory/services/discovery"
+	"inventory/services/dispatcher"
 	"inventory/services/optimizer"
 	"inventory/services/statuswriter"
 )
@@ -18,6 +19,7 @@ import (
 var (
 	discoverySvc    = rt.Service{Name: "discovery", Replicas: 1, New: discovery.New}
 	connectionsSvc  = rt.Service{Name: "connections", Replicas: 1, New: connections.New}
+	dispatcherSvc   = rt.Service{Name: "dispatcher", Replicas: 1, New: dispatcher.New}
 	optimizerSvc    = rt.Service{Name: "optimizer", Replicas: 1, New: optimizer.New}
 	statuswriterSvc = rt.Service{Name: "statuswriter", Replicas: 1, New: statuswriter.New}
 )
@@ -454,6 +456,7 @@ func (w *world) report(d time.Duration, act, state string, at time.Duration) {
 	w.send(model.AgentReports, d, r)
 }
 
+// The agent's clock can be behind the dispatcher's, which stamped the action.
 func TestReportsFromAnAgentWhoseClockIsBehind(t *testing.T) {
 	for state, want := range map[string]model.Status{
 		model.ReportSucceeded: model.StatusManaged,
@@ -479,6 +482,7 @@ func TestOldReportOfAnotherActionIsDropped(t *testing.T) {
 	w.wantStatus("vol-1", model.StatusMigrating)
 }
 
+// The dispatcher posts an action again, under the same id, when a post times
 // out. What the agent said of the first post must not end the second.
 func TestReportOfAnEarlierAttemptDoesNotEndTheAction(t *testing.T) {
 	for _, state := range []string{model.ReportFailed, model.ReportPending, model.ReportRejected} {
