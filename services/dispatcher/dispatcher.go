@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/agentapi"
@@ -76,7 +77,7 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	log := rt.Log(ctx).With("action", req.ActionID, "volume", req.VolumeID)
 	vol, found, err := d.volumes.Get(ctx, req.Account, req.VolumeID)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the volume: %w", err)
 	}
 	if !found {
 		log.Info("no such volume; dropping")
@@ -100,16 +101,19 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	// The agent runs one action per instance at a time.
 	busy, err := d.instanceBusy(ctx, req.Account, vol.AttachedTo)
 	if err != nil {
-		return err
+		return fmt.Errorf("checking whether the instance is busy: %w", err)
 	}
 	if busy {
 		req.Attempt++
 		body, _ := json.Marshal(req)
 		log.Info("instance busy; retrying later", "attempt", req.Attempt)
-		return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
+		if err := queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute}); err != nil {
+			return fmt.Errorf("sending the request again for later: %w", err)
+		}
+		return nil
 	}
 	if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
-		return err
+		return fmt.Errorf("reading the connection: %w", err)
 	} else if !connected {
 		log.Info("agent not connected; dropping")
 		return nil
@@ -122,7 +126,7 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		Set: store.Fields{"status": model.StatusMigrating, "progress": 0, "action_id": req.ActionID, "action_at": rt.Now(ctx)},
 		If:  []store.Cond{store.Eq("status", want), store.Eq("attached_to", vol.AttachedTo)}})
 	if err != nil {
-		return err
+		return fmt.Errorf("marking the volume migrating: %w", err)
 	}
 	if !res.Matched {
 		return errChanged // the request comes back, and is judged by the new record
@@ -141,13 +145,13 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		Set: store.Fields{"status": prevStatus, "action_id": prevAction},
 		If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)}})
 	if uerr != nil {
-		return uerr
+		return fmt.Errorf("undoing the mark after a failed post (%v): %w", err, uerr)
 	}
 	if errors.Is(err, agentapi.ErrGone) {
 		log.Info("agent gone; dropping")
 		return nil
 	}
-	return err
+	return fmt.Errorf("posting the command to the agent: %w", err)
 }
 
 // instanceBusy reports whether another volume on the instance is migrating.

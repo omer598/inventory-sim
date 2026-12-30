@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/queue"
@@ -72,13 +73,15 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
 	case "disconnect":
 		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID)); err != nil && !errors.Is(err, store.ErrConditionFailed) {
-			return err
+			return fmt.Errorf("deleting the connection: %w", err)
 		}
 		// A record that is still there is another connection's: the agent is
 		// connected. No record can also mean an earlier delivery of this
 		// event deleted it and then failed, so the volumes still move.
-		if _, connected, err := c.conns.Get(ctx, ev.Account, ev.Instance, "id"); err != nil || connected {
-			return err
+		if _, connected, err := c.conns.Get(ctx, ev.Account, ev.Instance, "id"); err != nil {
+			return fmt.Errorf("checking for another connection: %w", err)
+		} else if connected {
+			return nil
 		}
 		// Agents reconnect within seconds, and events are not ordered: a
 		// volume its agent reported on in the last two minutes keeps its
@@ -98,7 +101,7 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 func (c *Connections) connect(ctx context.Context, ev model.ConnectionEvent) error {
 	cur, found, err := c.conns.Get(ctx, ev.Account, ev.Instance)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the connection: %w", err)
 	}
 	unchanged := store.Missing("rev")
 	if found {
@@ -110,7 +113,10 @@ func (c *Connections) connect(ctx context.Context, ev model.ConnectionEvent) err
 	}
 	// If the record changed since, this fails and the event comes back.
 	_, err = c.conns.Put(ctx, model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}, unchanged)
-	return err
+	if err != nil {
+		return fmt.Errorf("recording the connection: %w", err)
+	}
+	return nil
 }
 
 // flip moves the instance's volumes in status from to status to, except
@@ -120,7 +126,7 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 	for {
 		vols, next, err := c.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("attached_to", instance)}, Fields: []string{"id", "status", "last_utilization_at"}, Limit: 1000, After: after})
 		if err != nil {
-			return err
+			return fmt.Errorf("reading the instance's volumes: %w", err)
 		}
 		for _, v := range vols {
 			if v.Status != from || (len(since) > 0 && v.LastUtilizationAt.After(since[0])) {
@@ -131,7 +137,7 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 			_, err := c.volumes.Update(ctx, account, v.ID, store.Update{Set: store.Fields{"status": to},
 				If: []store.Cond{store.Eq("status", from), store.Eq("attached_to", instance)}})
 			if err != nil {
-				return err
+				return fmt.Errorf("marking volume %s %s: %w", v.ID, to, err)
 			}
 		}
 		if next == "" {

@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
@@ -81,7 +82,7 @@ func (d *Discovery) refresh(ctx context.Context, account string, ids []string) (
 	start := rt.Now(ctx)
 	found, err := d.recordsByID(ctx, account, ids)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading the managed volumes: %w", err)
 	}
 	var managed []model.Volume
 	byID := map[string]model.Volume{}
@@ -98,7 +99,7 @@ func (d *Discovery) refresh(ctx context.Context, account string, ids []string) (
 	}
 	members, err := findIn(ctx, d.volumes, recordFields(), account, "source_id", recordIDs(managed))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading the members: %w", err)
 	}
 
 	inv := newInventory(managed)
@@ -156,14 +157,17 @@ func (inv *inventory) describeMembers(ctx context.Context, account, region strin
 	s := regionScan{region: region}
 	var err error
 	if s.vols, err = describeByID(ctx, account, region, ids); err != nil {
-		return s, err
+		return s, fmt.Errorf("describing the members: %w", err)
 	}
 	if unknown := inv.untyped(s.vols); len(unknown) > 0 {
 		s.insts, err = pages(ctx, func(p cloud.Page) ([]cloud.Instance, string, error) {
 			return cloud.DescribeInstances(ctx, account, region, unknown, p)
 		})
+		if err != nil {
+			return s, fmt.Errorf("describing the members' instances: %w", err)
+		}
 	}
-	return s, err
+	return s, nil
 }
 
 // untyped returns the instances vols are attached to whose type is unknown.

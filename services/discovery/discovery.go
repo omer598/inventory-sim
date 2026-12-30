@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/cloud"
@@ -96,20 +97,20 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("listing the regions: %w", err)
 	}
 
 	// The records come before the listing. A record this run knows about
 	// and the listing lacks then existed before the listing did.
 	recs, err := d.liveRecords(ctx, account)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the live records: %w", err)
 	}
 	readTook := rt.Now(ctx).Sub(start)
 
 	scans, err := scanRegions(ctx, account, regions)
 	if err != nil {
-		return err
+		return fmt.Errorf("scanning the regions: %w", err)
 	}
 	inv := newInventory(recs)
 	skipped := 0
@@ -132,7 +133,7 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 	}
 	if len(regions) > 0 && skipped == len(regions) {
 		if failed != nil {
-			return errors.Join(errors.New("no region could be scanned"), failed)
+			return fmt.Errorf("no region could be scanned: %w", failed)
 		}
 		// Trying again would not help: the next run sees whether access is back.
 		log.Warn("no access to any region", "regions", len(regions))
@@ -144,7 +145,7 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 	// recorded as deleted.
 	others, err := d.recordsByID(ctx, account, inv.unknownIDs())
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the records of new volumes: %w", err)
 	}
 	inv.addRecords(others)
 	for _, r := range others { // liveRecords reads only the statuses it knows
@@ -155,31 +156,31 @@ func (d *Discovery) discover(ctx context.Context, account string) error {
 
 	conns, err := d.connected(ctx, account)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the connections: %w", err)
 	}
 	saved, err := d.save(ctx, account, inv, inv.vols, conns)
 	if err != nil {
-		return err
+		return fmt.Errorf("saving the volumes: %w", err)
 	}
 	deleted, err := d.sweep(ctx, account, inv)
 	if err != nil {
-		return err
+		return fmt.Errorf("marking gone volumes deleted: %w", err)
 	}
 	vanished, err := d.sweepReplaced(ctx, account, inv)
 	if err != nil {
-		return err
+		return fmt.Errorf("marking replaced volumes deleted: %w", err)
 	}
 	deleted += vanished
 	recovered, err := d.recoverActions(ctx, account, inv)
 	if err != nil {
-		return err
+		return fmt.Errorf("ending overdue actions: %w", err)
 	}
 	if err := d.dropLostMembers(ctx, account, inv); err != nil {
-		return err
+		return fmt.Errorf("correcting arrays that lost members: %w", err)
 	}
 	resized, err := d.write(ctx, inv.totalsOps(account))
 	if err != nil {
-		return err
+		return fmt.Errorf("updating the arrays' totals: %w", err)
 	}
 	log.Info("discovery done", "volumes", len(inv.vols), "saved", saved, "deleted", deleted, "resized", resized, "recovered", recovered,
 		"regions", len(regions), "skipped", skipped, "read", readTook, "scan", scanTook, "took", rt.Now(ctx).Sub(start))
@@ -205,7 +206,7 @@ func (d *Discovery) save(ctx context.Context, account string, inv *inventory, vo
 		// write, so it does not undo what the connections service did.
 		fresh, err := d.connectedTo(ctx, account, attachedTo(batch))
 		if err != nil {
-			return saved, err
+			return saved, fmt.Errorf("reading the connections again: %w", err)
 		}
 		var ops []store.Op
 		for _, v := range batch {
@@ -228,7 +229,7 @@ func (d *Discovery) sweep(ctx context.Context, account string, inv *inventory) (
 	// full rather than reading every record's region up front.
 	recs, err := d.recordsByID(ctx, account, inv.unlistedIDs())
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("reading the unlisted records: %w", err)
 	}
 	deleted := 0
 	for _, region := range inv.regions {
@@ -242,7 +243,7 @@ func (d *Discovery) sweep(ctx context.Context, account string, inv *inventory) (
 			still, err := describeByID(ctx, account, region, recordIDs(batch))
 			if err != nil {
 				if errors.Is(err, rt.ErrJobTimeout) {
-					return deleted, err
+					return deleted, fmt.Errorf("confirming that volumes in %s are gone: %w", region, err)
 				}
 				rt.Log(ctx).Warn("sweep skipped", "account", account, "region", region, "err", err)
 				break
@@ -268,7 +269,7 @@ func (d *Discovery) dropLostMembers(ctx context.Context, account string, inv *in
 	}
 	members, err := findIn(ctx, d.volumes, []string{"id", "source_id", "array_id", "status"}, account, "source_id", short)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the members: %w", err)
 	}
 	ops, ids := inv.lostMemberOps(account, members)
 	if len(ops) == 0 {

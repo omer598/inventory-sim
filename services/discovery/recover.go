@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"inventory/infra/cloud"
@@ -43,7 +44,7 @@ func (d *Discovery) recoverActions(ctx context.Context, account string, inv *inv
 	}
 	conns, err := d.connectedTo(ctx, account, insts)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("reading the connections: %w", err)
 	}
 	var ops []store.Op
 	built := inv.builtFor()

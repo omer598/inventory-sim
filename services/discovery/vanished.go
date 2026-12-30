@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/cloud"
@@ -23,7 +24,7 @@ func (d *Discovery) sweepReplaced(ctx context.Context, account string, inv *inve
 	}
 	members, err := findIn(ctx, d.volumes, []string{"id", "source_id", "array_id", "status"}, account, "source_id", empty)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("reading the members: %w", err)
 	}
 	of := map[string][]model.Volume{}
 	for _, m := range members {
@@ -61,7 +62,7 @@ func (d *Discovery) anyExists(ctx context.Context, account, region string, ids [
 		vols, err := describeByID(ctx, account, region, ids[:n])
 		if err != nil {
 			if errors.Is(err, rt.ErrJobTimeout) {
-				return true, err
+				return true, fmt.Errorf("confirming that volumes in %s are gone: %w", region, err)
 			}
 			rt.Log(ctx).Warn("volumes not confirmed gone", "account", account, "region", region, "err", err)
 			return true, nil

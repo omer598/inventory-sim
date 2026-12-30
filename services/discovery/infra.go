@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/cloud"
@@ -37,12 +38,12 @@ func (d *Discovery) liveRecords(ctx context.Context, account string) ([]model.Vo
 	out, err := findAll(ctx, d.volumes, recordFields(), store.Eq("account", account),
 		store.In("status", model.StatusMigrating, model.StatusManaged, model.StatusMember))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading the arrays and their members: %w", err)
 	}
 	for _, status := range []model.Status{model.StatusMonitored, model.StatusUnmonitored, model.StatusDetached} {
 		recs, err := findAll(ctx, d.volumes, plainFields(), store.Eq("account", account), store.Eq("status", status))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("reading the %s volumes: %w", status, err)
 		}
 		for i := range recs {
 			recs[i].Status = status
@@ -146,7 +147,7 @@ func (d *Discovery) write(ctx context.Context, ops []store.Op) (int, error) {
 			return failed
 		})
 		if err != nil {
-			return written, err
+			return written, fmt.Errorf("writing volume records: %w", err)
 		}
 	}
 	return written, nil
@@ -173,10 +174,15 @@ func scanRegions(ctx context.Context, account string, regions []string) ([]regio
 			s.vols, s.err = pages(ctx, func(p cloud.Page) ([]cloud.Volume, string, error) {
 				return cloud.DescribeVolumes(ctx, account, region, nil, p)
 			})
-			if s.err == nil {
+			if s.err != nil {
+				s.err = fmt.Errorf("listing the volumes of %s: %w", region, s.err)
+			} else {
 				s.insts, s.err = pages(ctx, func(p cloud.Page) ([]cloud.Instance, string, error) {
 					return cloud.DescribeInstances(ctx, account, region, nil, p)
 				})
+				if s.err != nil {
+					s.err = fmt.Errorf("listing the instances of %s: %w", region, s.err)
+				}
 			}
 			if errors.Is(s.err, rt.ErrJobTimeout) {
 				return s.err

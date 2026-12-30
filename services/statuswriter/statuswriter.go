@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"inventory/infra/queue"
@@ -67,7 +68,7 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	log := rt.Log(ctx).With("action", rep.ActionID, "volume", rep.VolumeID, "state", rep.State)
 	vol, found, err := w.volumes.Get(ctx, rep.Account, rep.VolumeID)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the volume: %w", err)
 	}
 	if !found {
 		log.Info("no such volume; dropping")
@@ -115,7 +116,7 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
 			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID}
 		if _, err := w.volumes.Put(ctx, member, store.Missing("rev")); err != nil && !errors.Is(err, store.ErrConditionFailed) {
-			return err
+			return fmt.Errorf("recording member %s: %w", id, err)
 		}
 	}
 	if rep.State == model.ReportSucceeded {
@@ -131,7 +132,7 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	}
 	res, err := w.volumes.Update(ctx, vol.Account, vol.ID, store.Update{Set: set, If: unchanged})
 	if err != nil {
-		return err
+		return fmt.Errorf("recording the report: %w", err)
 	}
 	if !res.Matched {
 		return errChanged // the report comes back, and is judged by the new record
@@ -140,7 +141,10 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		return nil
 	}
 	body, _ := json.Marshal(model.Refresh{Account: vol.Account, VolumeID: vol.ID, Region: vol.Region, RequestedAt: rt.Now(ctx)})
-	return queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body})
+	if err := queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body}); err != nil {
+		return fmt.Errorf("asking for a refresh: %w", err)
+	}
+	return nil
 }
 
 // didNotRun reports whether state says that the action did not run.
@@ -153,7 +157,7 @@ func didNotRun(state string) bool {
 func (w *StatusWriter) retire(ctx context.Context, vol model.Volume, array string) error {
 	members, _, err := w.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", vol.Account), store.Eq("source_id", vol.ID)}, Limit: 1000})
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the members to retire: %w", err)
 	}
 	for _, m := range members {
 		if m.Status != model.StatusMember || m.ArrayID == array {
@@ -162,7 +166,7 @@ func (w *StatusWriter) retire(ctx context.Context, vol model.Volume, array strin
 		_, err := w.volumes.Update(ctx, m.Account, m.ID, store.Update{Set: store.Fields{"status": model.StatusDeleted},
 			If: []store.Cond{store.Eq("status", model.StatusMember), store.Eq("array_id", m.ArrayID)}})
 		if err != nil {
-			return err
+			return fmt.Errorf("retiring member %s: %w", m.ID, err)
 		}
 	}
 	return nil

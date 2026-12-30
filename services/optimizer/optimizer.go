@@ -13,6 +13,7 @@ package optimizer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"time"
 
@@ -63,7 +64,7 @@ func (o *Optimizer) Run(ctx context.Context) error {
 func (o *Optimizer) run(ctx context.Context, account string) error {
 	cfg, found, err := o.accounts.Get(ctx, account, account)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the account's settings: %w", err)
 	}
 	if !found || !cfg.AutoOptimize {
 		rt.Log(ctx).Info("optimizer is off", "account", account)
@@ -77,7 +78,7 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 	for {
 		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Fields: fields, Limit: 1000, After: after})
 		if err != nil {
-			return err
+			return fmt.Errorf("reading the account's volumes: %w", err)
 		}
 		vols = append(vols, page...)
 		if next == "" {
@@ -108,7 +109,7 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 		}
 		body, _ := json.Marshal(req)
 		if err := queue.Send(ctx, model.Actions, queue.Entry{Body: body}); err != nil {
-			return err
+			return fmt.Errorf("requesting %s of volume %s: %w", req.Kind, v.ID, err)
 		}
 	}
 	rt.Log(ctx).Info("optimizer done", "account", account, "optimize", picked, "resize", resized, "volumes", len(vols))
