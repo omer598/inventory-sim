@@ -23,6 +23,9 @@ import (
 // a report that ends an action is taken to be about an earlier attempt.
 const maxSkew = 30 * time.Second
 
+// errChanged: the volume's record changed while a report on it was handled.
+var errChanged = errors.New("the volume's record changed meanwhile")
+
 // StatusWriter is one replica.
 type StatusWriter struct {
 	volumes *store.Collection[model.Volume]
@@ -97,36 +100,40 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 			return err
 		}
 	}
+	// Other services, and the collector, write this record too: write only
+	// what the report says, and only if no other action or status came between.
+	unchanged := []store.Cond{store.Eq("status", vol.Status)}
+	if vol.ActionID != "" { // the field may be absent
+		unchanged = append(unchanged, store.Eq("action_id", vol.ActionID))
+	}
+	var set store.Fields
 	switch rep.State {
 	case model.ReportRunning:
-		vol.Status = model.StatusMigrating
-		vol.Progress = rep.Progress
+		set = store.Fields{"status": model.StatusMigrating, "progress": rep.Progress}
 	case model.ReportSucceeded:
-		vol.Status = model.StatusManaged
-		vol.Progress = 100
+		set = store.Fields{"status": model.StatusManaged, "progress": 100, "array_id": rep.ActionID, "members": len(rep.Members),
+			"size_gib": rep.SizeGiB, "iops": rep.IOPS, "throughput": rep.Throughput}
 		vol.ArrayID = rep.ActionID
-		vol.Members = len(rep.Members)
-		vol.SizeGiB, vol.IOPS, vol.Throughput = rep.SizeGiB, rep.IOPS, rep.Throughput
 		if err := w.retire(ctx, vol); err != nil {
 			return err
 		}
 	case model.ReportFailed, model.ReportRejected, model.ReportPending:
 		// The volume goes back to what it was; the optimizer asks again.
 		log.Info("action did not run", "reason", rep.Reason)
-		vol.Progress = 0
+		set = store.Fields{"status": model.StatusMonitored, "progress": 0, "action_id": vol.ArrayID}
 		if vol.ArrayID != "" {
-			vol.Status = model.StatusManaged
-			vol.ActionID = vol.ArrayID
-		} else {
-			vol.Status = model.StatusMonitored
-			vol.ActionID = ""
+			set["status"] = model.StatusManaged
 		}
 	default:
 		log.Warn("unknown report state; dropping")
 		return nil
 	}
-	if _, err := w.volumes.Put(ctx, vol); err != nil {
+	res, err := w.volumes.Update(ctx, vol.Account, vol.ID, store.Update{Set: set, If: unchanged})
+	if err != nil {
 		return err
+	}
+	if !res.Matched {
+		return errChanged // the report comes back, and is judged by the new record
 	}
 	if rep.State != model.ReportSucceeded {
 		return nil
@@ -150,8 +157,9 @@ func (w *StatusWriter) retire(ctx context.Context, vol model.Volume) error {
 		if m.Status != model.StatusMember || m.ArrayID == vol.ArrayID {
 			continue
 		}
-		m.Status = model.StatusDeleted
-		if _, err := w.volumes.Put(ctx, m); err != nil {
+		_, err := w.volumes.Update(ctx, m.Account, m.ID, store.Update{Set: store.Fields{"status": model.StatusDeleted},
+			If: []store.Cond{store.Eq("status", model.StatusMember), store.Eq("array_id", m.ArrayID)}})
+		if err != nil {
 			return err
 		}
 	}

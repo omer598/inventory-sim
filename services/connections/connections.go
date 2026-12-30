@@ -115,7 +115,7 @@ func (c *Connections) connect(ctx context.Context, ev model.ConnectionEvent) err
 func (c *Connections) flip(ctx context.Context, account, instance string, from, to model.Status, since ...time.Time) error {
 	after := ""
 	for {
-		vols, next, err := c.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("attached_to", instance)}, Limit: 1000, After: after})
+		vols, next, err := c.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("attached_to", instance)}, Fields: []string{"id", "status", "last_utilization_at"}, Limit: 1000, After: after})
 		if err != nil {
 			return err
 		}
@@ -123,8 +123,11 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 			if v.Status != from || (len(since) > 0 && v.LastUtilizationAt.After(since[0])) {
 				continue
 			}
-			v.Status = to
-			if _, err := c.volumes.Put(ctx, v); err != nil {
+			// Other services write these records too: change the status
+			// only, and only if it and the instance are still the same.
+			_, err := c.volumes.Update(ctx, account, v.ID, store.Update{Set: store.Fields{"status": to},
+				If: []store.Cond{store.Eq("status", from), store.Eq("attached_to", instance)}})
+			if err != nil {
 				return err
 			}
 		}

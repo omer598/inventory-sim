@@ -143,3 +143,64 @@ func TestConnectAfterTheAgentsClockWasSetBack(t *testing.T) {
 		})
 	}
 }
+
+// writeDuring changes vol-1 as another service would, between the read and
+// the write of the service under test.
+func (w *world) writeDuring(fields wire.Doc) {
+	done := false
+	w.after = func(req *wire.Request) string {
+		if !done && req.Store != nil && req.Store.Coll == model.Volumes && (req.Op == "store.get" || req.Op == "store.find") {
+			done = true
+			w.set("vol-1", fields)
+		}
+		return ""
+	}
+}
+
+func TestConnectionsKeepConcurrentWrites(t *testing.T) {
+	w := account(t)
+	w.seed(model.Volumes, rec("vol-1", model.StatusUnmonitored))
+	w.writeDuring(wire.Doc{"used_gib": value(77), "size_gib": value(200)})
+	w.event(0, "connect", "c-2", 0)
+	w.run(time.Minute, connectionsSvc)
+	if r := w.record("vol-1"); r.Status != model.StatusMonitored || r.UsedGiB != 77 || r.SizeGiB != 200 {
+		t.Errorf("status %q, used %d, size %d: want monitored, 77, 200", r.Status, r.UsedGiB, r.SizeGiB)
+	}
+
+	w = account(t)
+	w.seed(model.Volumes, rec("vol-1", model.StatusMonitored))
+	w.writeDuring(wire.Doc{"status": value(model.StatusMigrating), "action_id": value("act-1")})
+	w.event(0, "disconnect", "c-1", 0)
+	w.run(time.Minute, connectionsSvc)
+	if r := w.record("vol-1"); r.Status != model.StatusMigrating || r.ActionID != "act-1" {
+		t.Errorf("status %q, action %q: want migrating, act-1", r.Status, r.ActionID)
+	}
+}
+
+func TestStatusWriterKeepsConcurrentWrites(t *testing.T) {
+	w := account(t)
+	w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", time.Minute))
+	w.writeDuring(wire.Doc{"used_gib": value(77), "attached_to": value("i-2")})
+	w.report(0, "act-1", model.ReportSucceeded, 0)
+	w.run(time.Minute, statuswriterSvc)
+	r := w.record("vol-1")
+	if r.UsedGiB != 77 || r.AttachedTo != "i-2" {
+		t.Errorf("used %d, attached to %q: want 77, i-2", r.UsedGiB, r.AttachedTo)
+	}
+	if r.Status != model.StatusManaged || r.ArrayID != "act-1" || r.Members != 2 || r.SizeGiB != 100 || r.Progress != 100 {
+		t.Errorf("the report was not recorded: %+v", r)
+	}
+
+	// A newer action took the volume: the report is judged again.
+	w = account(t)
+	w.seed(model.Volumes, w.migrating("vol-1", "", "act-1", time.Minute))
+	w.writeDuring(wire.Doc{"action_id": value("act-2"), "action_at": value(w.now.Add(time.Minute))})
+	w.report(0, "act-1", model.ReportFailed, 0)
+	w.run(3*time.Minute, statuswriterSvc)
+	if r := w.record("vol-1"); r.Status != model.StatusMigrating || r.ActionID != "act-2" {
+		t.Errorf("status %q, action %q: want migrating, act-2", r.Status, r.ActionID)
+	}
+	if n := len(w.queues[model.AgentReports]); n != 0 {
+		t.Errorf("%d reports left on the queue", n)
+	}
+}
